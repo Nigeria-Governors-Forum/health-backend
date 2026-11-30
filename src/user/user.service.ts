@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -51,7 +52,7 @@ function getPrismaModel(prisma: any, name: string): any {
   if (norm === 'health_training_institutions') {
     return prisma.health_Training_Institutions;
   }
-  if (norm === 'health_fin' ) {
+  if (norm === 'health_fin') {
     return prisma.health_Fin;
   }
   if (
@@ -162,13 +163,22 @@ export class UserService {
   }
 
   async create(data: CreateUserDto) {
+    const existingUser = await this.prisma.user.findUnique({
+      where: { email: data.email },
+    });
+
+    if (existingUser) {
+      throw new ConflictException('A user with this email already exists');
+    }
     const hashedPassword = await bcrypt.hash(data.password, 10);
-    return this.prisma.user.create({
+    const user = await this.prisma.user.create({
       data: {
         ...data,
         password: hashedPassword,
       },
     });
+    const { password, ...result } = user;
+    return result;
   }
 
   async update(id: string, data: UpdateUserDto) {
@@ -262,7 +272,7 @@ export class UserService {
       if (normLower === 'demography_lga') canonicalSheetKey = 'Demography_LGA';
       else if (normLower === 'health_fin')
         canonicalSheetKey = 'Health_Fin';
-      else if ( normLower === 'health_facilities')
+      else if (normLower === 'health_facilities')
         canonicalSheetKey = 'Health_Facilities';
       else if (
         normLower === 'health_fac_service_provision' ||
@@ -442,7 +452,7 @@ export class UserService {
                   fieldName === 'lga_population' ||
                   fieldName === 'percentage' ||
                   fieldName === 'target' ||
-                  ((canonicalSheetKey === 'Health_Fin' ) && fieldName === 'value') ||
+                  ((canonicalSheetKey === 'Health_Fin') && fieldName === 'value') ||
                   (usesCalendarYear && fieldName === 'value') ||
                   (canonicalSheetKey === 'HRH' && fieldName === 'density');
                 value = parseNumericValue(value, isFloat);
@@ -452,7 +462,7 @@ export class UserService {
             // Map section column to page field
             if (fieldName === 'section') fieldName = 'page';
 
-            if (canonicalSheetKey === 'Health_Fin' ) {
+            if (canonicalSheetKey === 'Health_Fin') {
               if (fieldName === 'type') fieldName = 'category';
               if (fieldName === 'page') fieldName = 'Page';
               if (fieldName === 'exp_type') fieldName = 'expenditure_type';
@@ -617,7 +627,7 @@ export class UserService {
 
           const yearToValidate = usesCalendarYear
             ? sanitized.calendar_year ??
-              Number(sanitized.data_year ?? defaultYear)
+            Number(sanitized.data_year ?? defaultYear)
             : sanitized.year;
           if (
             yearToValidate === null ||

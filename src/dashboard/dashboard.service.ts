@@ -41,6 +41,8 @@ export class DashboardService {
         : '';
       if (key) data[key] = row.value;
     });
+    console.log("data", data['under_1_population']);
+
 
     const hFacilities = await this.prisma.health_Facilities.findMany({
       where: { state, year: Number(year) },
@@ -74,73 +76,6 @@ export class DashboardService {
       }));
 
     const totalHardToReach = hardToReachLGAs.length;
-
-    // const numYear = Number(year);
-    // const targetYears = [numYear - 2, numYear - 1, numYear];
-    // const targetYearStrings = targetYears.map(String);
-
-    // const access_Service_Utilization =
-    //   await this.prisma.access_Service_Utilization.findMany({
-    //     where: {
-    //       state: { equals: state, mode: 'insensitive' },
-    //       OR: [
-    //         { data_year: { in: targetYearStrings } },
-    //         { calendar_year: { in: targetYears } },
-    //       ],
-    //       indicator: {
-    //         equals: '4th ANC Visit',
-    //         mode: 'insensitive',
-    //       }
-    //     },
-    //   });
-
-    // const healthOutcome = await this.prisma.health_Outcomes.findMany({
-    //   where: {
-    //     state: {
-    //       equals: state,
-    //       mode: 'insensitive',
-    //     },
-    //     OR: [
-    //       { data_year: { in: targetYearStrings } },
-    //       { calendar_year: { in: targetYears } },
-    //     ],
-    //     indicator: {
-    //       in: ['Children with Stunting', 'Zero Dose'],
-    //       mode: 'insensitive',
-    //     },
-    //   },
-    // });
-
-    // const graphData = [
-    //   ...access_Service_Utilization,
-    //   ...healthOutcome,
-    // ];
-
-    // const result = targetYears.map((y) => {
-    //   const yearData = graphData.filter(
-    //     (item) =>
-    //       Number(item.data_year ?? item.calendar_year) === y,
-    //   );
-
-    //   const ancVisit = yearData.find(
-    //     (item) => item.indicator?.trim() === '4th ANC Visit',
-    //   );
-
-    //   const stunting = yearData.find(
-    //     (item) => item.indicator?.trim() === 'Children with Stunting',
-    //   );
-
-    //   const zeroDose = yearData.find(
-    //     (item) => item.indicator?.trim() === 'Zero Dose',
-    //   );
-
-    //   return {
-    //     year: y,
-    //     fourth_anc_visit: ancVisit?.value ?? null,
-    //     stunting: stunting?.value ?? null,
-    //     zero_dose: zeroDose?.value ?? null,
-    //   };
-    // });
 
     const numYear = Number(year);
 
@@ -252,9 +187,20 @@ export class DashboardService {
 
       return {
         year: y,
-        fourth_anc_visit: ancVisit?.value ?? null,
+        fourth_anc_visit:
+          ancVisit?.value != null
+            ? Number((ancVisit.value * 100).toFixed(1))
+            : null,
         stunting: stunting?.value ?? null,
-        zero_dose: zeroDose?.value ?? null,
+        // zero_dose: zeroDose?.value !== null ? Number((zeroDose.value / data['under_1_population']).toFixed(1)) : null,
+        zero_dose:
+          zeroDose?.value != null &&
+            data?.under_1_population != null &&
+            data.under_1_population > 0
+            ? Number(
+              ((zeroDose.value / data.under_1_population) * 100).toFixed(1),
+            )
+            : null,
       };
     });
 
@@ -278,7 +224,6 @@ export class DashboardService {
         }
       },
     });
-
 
     return {
       data: {
