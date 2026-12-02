@@ -32,11 +32,12 @@ import { interval, map, Observable, take } from 'rxjs';
 
 @Controller('user')
 export class UserController {
-  constructor(private readonly userService: UserService) {}
+  constructor(private readonly userService: UserService) { }
 
   @Get()
   @UseGuards(JwtAuthGuard)
-  findAll() {
+  findAll(@Req() req: any) {
+    this.userService.assertAdminRole(req.user);
     return this.userService.findAll();
   }
 
@@ -74,18 +75,24 @@ export class UserController {
   }
 
   @Post('register')
-  create(@Body() data: CreateUserDto) {
+  @UseGuards(JwtAuthGuard)
+  create(@Req() req: any, @Body() data: CreateUserDto) {
+    this.userService.assertAdminRole(req.user);
     return this.userService.create(data);
   }
 
   @Put(':id')
-  update(@Param('id') id: string, @Body() data: UpdateUserDto) {
+  @UseGuards(JwtAuthGuard)
+  update(@Req() req: any, @Param('id') id: string, @Body() data: UpdateUserDto) {
+    this.userService.assertAdminRole(req.user);
     return this.userService.update(id, data);
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.userService.remove(id);
+  @UseGuards(JwtAuthGuard)
+  remove(@Req() req: any, @Param('id') id: string) {
+    this.userService.assertAdminRole(req.user);
+    return this.userService.remove(id, req.user.id);
   }
 
   @Post('login')
@@ -103,7 +110,12 @@ export class UserController {
   }
 
   @Post('reset-password')
-  async resetPassword(@Body() resetPasswordDto: ResetPasswordDto) {
+  @UseGuards(JwtAuthGuard)
+  async resetPassword(
+    @Req() req: any,
+    @Body() resetPasswordDto: ResetPasswordDto,
+  ) {
+    this.userService.assertAdminRole(req.user);
     return this.userService.resetPassword(
       resetPasswordDto.email,
       resetPasswordDto.newPassword,

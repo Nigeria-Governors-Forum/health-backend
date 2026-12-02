@@ -163,37 +163,37 @@ export class UserService {
     string,
     { roleLabel: string; portalView: string; defaultPage: string }
   > = {
-    dhprs: {
-      roleLabel: 'Director of Health Planning, Research & Statistics',
-      portalView: 'dhprs',
-      defaultPage: 'p1',
-    },
-    mda: {
-      roleLabel: 'MDA Officer (Guest Login)',
-      portalView: 'mda',
-      defaultPage: 'assigned',
-    },
-    hch: {
-      roleLabel: 'Honourable Commissioner for Health',
-      portalView: 'hch',
-      defaultPage: 'review',
-    },
-    ngf: {
-      roleLabel: 'NGF Health Team',
-      portalView: 'ngf',
-      defaultPage: 'dash',
-    },
-    'h-admin': {
-      roleLabel: 'Health Administrator',
-      portalView: 'h-admin',
-      defaultPage: 'dash',
-    },
-    's-admin': {
-      roleLabel: 'Super Administrator',
-      portalView: 's-admin',
-      defaultPage: 'admin',
-    },
-  };
+      dhprs: {
+        roleLabel: 'Director of Health Planning, Research & Statistics',
+        portalView: 'dhprs',
+        defaultPage: 'p1',
+      },
+      mda: {
+        roleLabel: 'MDA Officer (Guest Login)',
+        portalView: 'mda',
+        defaultPage: 'assigned',
+      },
+      hch: {
+        roleLabel: 'Honourable Commissioner for Health',
+        portalView: 'hch',
+        defaultPage: 'review',
+      },
+      ngf: {
+        roleLabel: 'NGF Health Team',
+        portalView: 'ngf',
+        defaultPage: 'dash',
+      },
+      'h-admin': {
+        roleLabel: 'Health Administrator',
+        portalView: 'h-admin',
+        defaultPage: 'dash',
+      },
+      's-admin': {
+        roleLabel: 'Super Administrator',
+        portalView: 's-admin',
+        defaultPage: 'admin',
+      },
+    };
 
   private normalizeRole(role?: string): string {
     const clean = (role ?? '').trim().toLowerCase();
@@ -230,6 +230,15 @@ export class UserService {
     };
   }
 
+  assertAdminRole(reqUser: any) {
+    const role = this.normalizeRole(reqUser?.role);
+    if (!['ngf', 'h-admin', 's-admin'].includes(role)) {
+      throw new ForbiddenException(
+        'Only NGF, Health Admin, or Super Admin can manage user accounts.',
+      );
+    }
+  }
+
   async findAll() {
     const users = await this.prisma.user.findMany({
       orderBy: { id: 'asc' },
@@ -245,11 +254,19 @@ export class UserService {
       throw new ConflictException('A user with this email already exists');
     }
     const hashedPassword = await bcrypt.hash(data.password, 10);
+    const normalizedRole = this.normalizeRole(data.role);
     const user = await this.prisma.user.create({
       data: {
         ...data,
+        username: data.username.trim(),
         email: normalizedEmail,
-        role: data.role.trim().toLowerCase(),
+        role: normalizedRole,
+        state: data.state.trim(),
+        organization: data.organization?.trim() || null,
+        assignedSections: Array.isArray(data.assignedSections)
+          ? data.assignedSections
+          : [],
+        isActive: data.isActive ?? true,
         password: hashedPassword,
       },
     });
@@ -258,29 +275,59 @@ export class UserService {
   }
 
   async update(id: string, data: UpdateUserDto) {
+    const numericId = Number(id);
+    const current = await this.prisma.user.findUnique({
+      where: { id: numericId },
+    });
+    if (!current) {
+      throw new NotFoundException('User account not found');
+    }
+
     const updateData: any = { ...data };
-    if (data.email) {
-      updateData.email = data.email.trim().toLowerCase();
+    if (data.username !== undefined) {
+      updateData.username = data.username.trim();
     }
-    if (data.role) {
-      updateData.role = data.role.trim().toLowerCase();
+    if (data.email !== undefined) {
+      const normalizedEmail = data.email.trim().toLowerCase();
+      if (normalizedEmail !== current.email.toLowerCase()) {
+        const conflict = await this.findByEmail(normalizedEmail);
+        if (conflict && conflict.id !== numericId) {
+          throw new ConflictException('Another user already uses this email');
+        }
+      }
+      updateData.email = normalizedEmail;
     }
-    if (data.password) {
-      updateData.password = await bcrypt.hash(data.password, 10);
+    if (data.role !== undefined) {
+      updateData.role = this.normalizeRole(data.role);
+    }
+    if (data.state !== undefined) {
+      updateData.state = data.state.trim();
+    }
+    if (data.organization !== undefined) {
+      updateData.organization = data.organization.trim() || null;
+    }
+    if (data.password && data.password.trim()) {
+      updateData.password = await bcrypt.hash(data.password.trim(), 10);
     } else {
       delete updateData.password;
     }
     const updated = await this.prisma.user.update({
-      where: { id: Number(id) },
+      where: { id: numericId },
       data: updateData,
     });
     const { password, ...result } = updated;
     return result;
   }
 
-  async remove(id: string) {
+  async remove(id: string, currentUserId?: number) {
+    const numericId = Number(id);
+    if (currentUserId && numericId === Number(currentUserId)) {
+      throw new BadRequestException(
+        'You cannot delete your own account while signed in.',
+      );
+    }
     return this.prisma.user.delete({
-      where: { id: Number(id) },
+      where: { id: numericId },
     });
   }
 
@@ -398,30 +445,30 @@ export class UserService {
 
     const saved = existing
       ? await this.prisma.user.update({
-          where: { id: existing.id },
-          data: {
-            username: name,
-            role: 'mda',
-            state: targetState,
-            organization: org,
-            assignedSections: sections,
-            invitedById: reqUser.id,
-            isActive: true,
-          },
-        })
+        where: { id: existing.id },
+        data: {
+          username: name,
+          role: 'mda',
+          state: targetState,
+          organization: org,
+          assignedSections: sections,
+          invitedById: reqUser.id,
+          isActive: true,
+        },
+      })
       : await this.prisma.user.create({
-          data: {
-            email,
-            username: name,
-            password: hashedPassword,
-            role: 'mda',
-            state: targetState,
-            organization: org,
-            assignedSections: sections,
-            invitedById: reqUser.id,
-            isActive: true,
-          },
-        });
+        data: {
+          email,
+          username: name,
+          password: hashedPassword,
+          role: 'mda',
+          state: targetState,
+          organization: org,
+          assignedSections: sections,
+          invitedById: reqUser.id,
+          isActive: true,
+        },
+      });
 
     return {
       id: saved.id,
