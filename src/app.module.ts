@@ -21,6 +21,8 @@ import { HealthInsuranceModule } from './health-insurance/health-insurance.modul
 import { HealthOutcomesModule } from './health-outcomes/health-outcomes.module';
 import { ThreatAssessmentModule } from './threat-assessment/threat-assessment.module';
 import { PartnersMappingModule } from './partners-mapping/partners-mapping.module';
+import { ShpCommentsModule } from './shp-comments/shp-comments.module';
+import { ShpSubmissionsModule } from './shp-submissions/shp-submissions.module';
 
 @Module({
   imports: [
@@ -41,6 +43,8 @@ import { PartnersMappingModule } from './partners-mapping/partners-mapping.modul
     HealthOutcomesModule,
     ThreatAssessmentModule,
     PartnersMappingModule,
+    ShpCommentsModule,
+    ShpSubmissionsModule,
   ],
   controllers: [AppController],
   providers: [

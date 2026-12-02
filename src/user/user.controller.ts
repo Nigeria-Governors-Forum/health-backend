@@ -14,6 +14,8 @@ import {
   UploadedFile,
   UseInterceptors,
   Sse,
+  Req,
+  Query,
 } from '@nestjs/common';
 import { UserService } from './user.service';
 import { CreateUserDto } from './create-user.dto';
@@ -36,6 +38,34 @@ export class UserController {
   @UseGuards(JwtAuthGuard)
   findAll() {
     return this.userService.findAll();
+  }
+
+  @Get('me')
+  @UseGuards(JwtAuthGuard)
+  getProfile(@Req() req: any) {
+    return this.userService.getProfile(req.user.id);
+  }
+
+  @Get('official-team')
+  @UseGuards(JwtAuthGuard)
+  getOfficialTeam(@Req() req: any, @Query('state') state?: string) {
+    return this.userService.getOfficialTeam(req.user, state);
+  }
+
+  @Post('official-invite')
+  @UseGuards(JwtAuthGuard)
+  inviteOfficialMda(
+    @Req() req: any,
+    @Body()
+    body: {
+      name: string;
+      email: string;
+      organization: string;
+      sections: string[];
+      state?: string;
+    },
+  ) {
+    return this.userService.inviteOfficialMda(req.user, body);
   }
 
   @Get(':email')
@@ -67,6 +97,11 @@ export class UserController {
     return this.userService.login(user);
   }
 
+  @Post('official-login')
+  async officialLogin(@Body() loginDto: LoginDto) {
+    return this.userService.officialLogin(loginDto.email, loginDto.password);
+  }
+
   @Post('reset-password')
   async resetPassword(@Body() resetPasswordDto: ResetPasswordDto) {
     return this.userService.resetPassword(
@@ -87,6 +122,11 @@ export class UserController {
       // Validate year
       if (year < 2000 || year > 2100) {
         throw new BadRequestException('Year must be between 2000 and 2100');
+      }
+      if (year >= 2026) {
+        throw new BadRequestException(
+          'Excel upload has ended for 2026 onward. Please submit 2026+ data through the Official SHP Data Collection Portal.',
+        );
       }
 
       if (!file) {

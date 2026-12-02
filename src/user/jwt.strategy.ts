@@ -19,6 +19,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       username: payload.username,
       role: payload.role,
       state: payload.state,
+      organization: payload.organization ?? null,
+      assignedSections: Array.isArray(payload.assignedSections)
+        ? payload.assignedSections
+        : [],
     };
   }
 }
