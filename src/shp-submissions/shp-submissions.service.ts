@@ -37,6 +37,27 @@ const NATIONAL_ROLES = new Set([
 
 const SECTION_IDS = ['dem', 'cap', 'fin', 'sc', 'cov', 'inn'];
 
+const ESSENTIAL_SERVICE_FIELDS: Array<{ id: string; label: string }> = [
+  { id: 'svc_anc', label: 'Facilities providing ANC services' },
+  { id: 'svc_del', label: 'Facilities providing delivery services' },
+  { id: 'svc_imm', label: 'Facilities providing immunisation services' },
+  { id: 'svc_fp', label: 'Facilities providing family planning services' },
+  {
+    id: 'svc_gmp',
+    label: 'Facilities providing growth monitoring and promotion services',
+  },
+  { id: 'svc_atm', label: 'Facilities providing ATM services' },
+];
+
+const FACILITY_DISTRIBUTION_KEYS = [
+  'fac_pri_pub',
+  'fac_pri_pvt',
+  'fac_sec_pub',
+  'fac_sec_pvt',
+  'fac_ter_pub',
+  'fac_ter_pvt',
+];
+
 const REVIEW_CHECK_FIELDS: Array<{ id: string; label: string }> = [
   { id: 'rev_p1', label: 'Demographics pre-filled figures review' },
   { id: 'rev_p7', label: 'Training institutions review' },
@@ -452,6 +473,28 @@ export class ShpSubmissionsService {
         errors.push(
           `Hard-to-reach wards (${rawHtr}) cannot be greater than wards in LGA (${rawWards}) for ${lgaKey}.`,
         );
+      }
+    }
+
+    const hasAnyFacilityCount = FACILITY_DISTRIBUTION_KEYS.some(
+      (k) => typeof values[k] === 'number' && !Number.isNaN(values[k]),
+    );
+    if (hasAnyFacilityCount) {
+      const facTot = FACILITY_DISTRIBUTION_KEYS.reduce(
+        (sum, k) =>
+          sum +
+          (typeof values[k] === 'number' && !Number.isNaN(values[k])
+            ? Number(values[k])
+            : 0),
+        0,
+      );
+      for (const svc of ESSENTIAL_SERVICE_FIELDS) {
+        const val = values[svc.id];
+        if (typeof val === 'number' && !Number.isNaN(val) && val > facTot) {
+          errors.push(
+            `${svc.label} (${val}) cannot exceed Total health facilities (${facTot}).`,
+          );
+        }
       }
     }
 
