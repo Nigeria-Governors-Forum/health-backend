@@ -42,7 +42,7 @@ const STATE_ZONE_MAP: Record<string, string> = {
   zamfara: 'North-West',
 };
 
-const SHP_LGA_NAMES: Array<{ id: string; name: string }> = [
+export const SHP_LGA_NAMES: Array<{ id: string; name: string }> = [
   { id: 'l01', name: 'Aba North' },
   { id: 'l02', name: 'Aba South' },
   { id: 'l03', name: 'Arochukwu' },

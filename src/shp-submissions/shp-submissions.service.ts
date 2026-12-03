@@ -7,7 +7,16 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { ReviewShpSubmissionDto } from './dto/review-shp-submission.dto';
 import { SaveShpDraftDto } from './dto/save-shp-draft.dto';
 import { SubmitShpProfileDto } from './dto/submit-shp-profile.dto';
-import { ShpAnalyticsSyncService } from './shp-analytics-sync.service';
+import {
+  SHP_LGA_NAMES,
+  ShpAnalyticsSyncService,
+} from './shp-analytics-sync.service';
+
+export interface PreviousPopulationBaseline {
+  year: number;
+  tpop: number | null;
+  lpop: Record<string, number>;
+}
 
 export interface AuthReqUser {
   id: number;
@@ -136,16 +145,129 @@ export class ShpSubmissionsService {
     });
   }
 
+  private normalizeNameKey(value?: string | null): string {
+    return (value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  private async getPreviousYearPopulationBaseline(
+    state: string,
+    year: number,
+  ): Promise<PreviousPopulationBaseline> {
+    const prevYear = year - 1;
+    const [prevSub, demRows, lgaRows] = await Promise.all([
+      this.findSubmission(state, prevYear),
+      this.prisma.demography.findMany({
+        where: {
+          state: { equals: state, mode: 'insensitive' },
+          year: prevYear,
+        },
+        select: { indicator: true, value: true },
+      }),
+      this.prisma.demography_LGA.findMany({
+        where: {
+          state: { equals: state, mode: 'insensitive' },
+          year: prevYear,
+        },
+        select: { lga: true, lga_population: true },
+      }),
+    ]);
+
+    const prevSubValues = ((prevSub?.values as Record<string, any>) ??
+      {}) as Record<string, any>;
+
+    const lgaPopByName = new Map<string, number>();
+    for (const row of lgaRows) {
+      const key = this.normalizeNameKey(row.lga);
+      if (
+        key &&
+        typeof row.lga_population === 'number' &&
+        Number.isFinite(row.lga_population) &&
+        row.lga_population > 0 &&
+        !lgaPopByName.has(key)
+      ) {
+        lgaPopByName.set(key, Math.round(row.lga_population));
+      }
+    }
+
+    const lpop: Record<string, number> = {};
+    for (const l of SHP_LGA_NAMES) {
+      const fromSub = prevSubValues[`lpop_${l.id}`];
+      if (
+        typeof fromSub === 'number' &&
+        Number.isFinite(fromSub) &&
+        fromSub > 0
+      ) {
+        lpop[l.id] = Math.round(fromSub);
+        continue;
+      }
+      const fromDb = lgaPopByName.get(this.normalizeNameKey(l.name));
+      if (typeof fromDb === 'number') {
+        lpop[l.id] = fromDb;
+      }
+    }
+
+    let tpop: number | null = null;
+    if (
+      typeof prevSubValues.tpop === 'number' &&
+      Number.isFinite(prevSubValues.tpop) &&
+      prevSubValues.tpop > 0
+    ) {
+      tpop = Math.round(prevSubValues.tpop);
+    } else {
+      const totalPopRow = demRows.find(
+        (r) =>
+          this.normalizeNameKey(r.indicator) === 'totalpopulation' &&
+          typeof r.value === 'number' &&
+          Number.isFinite(r.value) &&
+          r.value > 0,
+      );
+      if (totalPopRow && typeof totalPopRow.value === 'number') {
+        tpop = Math.round(totalPopRow.value);
+      } else {
+        const lgaSum = Object.values(lpop).reduce((sum, n) => sum + n, 0);
+        if (lgaSum > 0) {
+          tpop = lgaSum;
+        }
+      }
+    }
+
+    return { year: prevYear, tpop, lpop };
+  }
+
+  private mergePopulationPrefill(
+    values: Record<string, any>,
+    baseline: PreviousPopulationBaseline,
+  ): Record<string, any> {
+    const merged: Record<string, any> = { ...values };
+    if (
+      (merged.tpop === undefined || merged.tpop === null) &&
+      baseline.tpop !== null
+    ) {
+      merged.tpop = baseline.tpop;
+    }
+    for (const [lgaId, pop] of Object.entries(baseline.lpop)) {
+      const key = `lpop_${lgaId}`;
+      if (merged[key] === undefined || merged[key] === null) {
+        merged[key] = pop;
+      }
+    }
+    return merged;
+  }
+
   async getOne(user: AuthReqUser, stateParam?: string, yearParam?: number) {
     const state = this.resolveTargetState(user, stateParam);
     const year = yearParam ? Number(yearParam) : new Date().getFullYear();
-    const existing = await this.findSubmission(state, year);
+    const [existing, previousBaseline] = await Promise.all([
+      this.findSubmission(state, year),
+      this.getPreviousYearPopulationBaseline(state, year),
+    ]);
     if (!existing) {
       return {
         state,
         year,
         status: 'draft',
-        values: {},
+        values: this.mergePopulationPrefill({}, previousBaseline),
+        previousBaseline,
         saved: {},
         approvals: {},
         mdaDone: {},
@@ -155,7 +277,14 @@ export class ShpSubmissionsService {
         exists: false,
       };
     }
-    return { ...existing, exists: true };
+    const existingValues = ((existing.values as Record<string, any>) ??
+      {}) as Record<string, any>;
+    return {
+      ...existing,
+      values: this.mergePopulationPrefill(existingValues, previousBaseline),
+      previousBaseline,
+      exists: true,
+    };
   }
 
   async listAll(user: AuthReqUser, yearParam?: number) {
@@ -186,10 +315,18 @@ export class ShpSubmissionsService {
 
     if (
       existing &&
-      (existing.status === 'submitted' || existing.status === 'approved')
+      (existing.status === 'submitted' ||
+        existing.status === 'approved' ||
+        existing.status === 'published')
     ) {
       throw new BadRequestException(
         `Form for ${state} (${year}) is currently ${existing.status} and locked from editing.`,
+      );
+    }
+
+    if (existing?.status === 'mda_review' && role !== 'mda') {
+      throw new BadRequestException(
+        `Form for ${state} (${year}) is currently under MDA Officer review and locked from DHPRS edits.`,
       );
     }
 
@@ -252,21 +389,13 @@ export class ShpSubmissionsService {
           },
         });
 
-    if (year >= 2026) {
-      await this.analyticsSync.syncSubmissionToDashboard({
-        state,
-        year,
-        values: nextValues,
-        rows: (savedRecord.rows as any) ?? dto.rows ?? null,
-      });
-    }
-
     return savedRecord;
   }
 
   private validateForFinalSubmit(
     values: Record<string, any>,
     clientErrors?: Array<{ pid?: string; fid?: string; msg?: string }>,
+    previousBaseline?: PreviousPopulationBaseline,
   ): string[] {
     const errors: string[] = [];
 
@@ -282,6 +411,48 @@ export class ShpSubmissionsService {
       values.tpop <= 0
     ) {
       errors.push('Total population is required before final submission.');
+    } else if (
+      previousBaseline &&
+      previousBaseline.tpop !== null &&
+      values.tpop < previousBaseline.tpop
+    ) {
+      errors.push(
+        `Total population (${values.tpop}) cannot be less than previous year (${previousBaseline.year}: ${previousBaseline.tpop}).`,
+      );
+    }
+
+    if (previousBaseline) {
+      const lgaNameMap = new Map(SHP_LGA_NAMES.map((l) => [l.id, l.name]));
+      for (const [lgaId, prevPop] of Object.entries(previousBaseline.lpop)) {
+        const curPop = values[`lpop_${lgaId}`];
+        if (
+          typeof curPop === 'number' &&
+          !Number.isNaN(curPop) &&
+          curPop < prevPop
+        ) {
+          const label = lgaNameMap.get(lgaId) || lgaId;
+          errors.push(
+            `Population for ${label} (${curPop}) cannot be less than previous year (${previousBaseline.year}: ${prevPop}).`,
+          );
+        }
+      }
+    }
+
+    for (const [key, rawHtr] of Object.entries(values)) {
+      if (!key.startsWith('lhtr_')) continue;
+      const lgaKey = key.slice(5);
+      const rawWards = values[`lwd_${lgaKey}`];
+      if (
+        typeof rawHtr === 'number' &&
+        !Number.isNaN(rawHtr) &&
+        typeof rawWards === 'number' &&
+        !Number.isNaN(rawWards) &&
+        rawHtr > rawWards
+      ) {
+        errors.push(
+          `Hard-to-reach wards (${rawHtr}) cannot be greater than wards in LGA (${rawWards}) for ${lgaKey}.`,
+        );
+      }
     }
 
     for (const chk of REVIEW_CHECK_FIELDS) {
@@ -307,7 +478,9 @@ export class ShpSubmissionsService {
 
     if (
       existing &&
-      (existing.status === 'submitted' || existing.status === 'approved')
+      ['mda_review', 'submitted', 'approved', 'published'].includes(
+        existing.status,
+      )
     ) {
       throw new BadRequestException(
         `This submission is already ${existing.status}.`,
@@ -322,9 +495,14 @@ export class ShpSubmissionsService {
       ? { ...prevValues, ...dto.values }
       : prevValues;
 
+    const previousBaseline = await this.getPreviousYearPopulationBaseline(
+      state,
+      year,
+    );
     const validationIssues = this.validateForFinalSubmit(
       mergedValues,
       dto.validationErrors,
+      previousBaseline,
     );
     if (validationIssues.length > 0) {
       throw new BadRequestException({
@@ -353,8 +531,8 @@ export class ShpSubmissionsService {
         at: nowStamp,
         who: user.username,
         what: first
-          ? 'Submitted the form to the Commissioner'
-          : 'Resubmitted the form to the Commissioner',
+          ? 'Submitted by DHPRS for MDA Officer approval'
+          : 'Resubmitted by DHPRS for MDA Officer approval',
       },
     ];
 
@@ -362,10 +540,11 @@ export class ShpSubmissionsService {
       ? await this.prisma.shp_Submission.update({
           where: { id: existing.id },
           data: {
-            status: 'submitted',
+            status: 'mda_review',
             values: mergedValues,
             saved: dto.saved ?? ((existing.saved as any) || {}),
             approvals: nextApprovals,
+            mdaDone: {},
             ...(dto.rows ? { rows: dto.rows } : {}),
             ...(typeof dto.seq === 'number' ? { seq: dto.seq } : {}),
             history: nextHistory,
@@ -378,7 +557,7 @@ export class ShpSubmissionsService {
           data: {
             state,
             year,
-            status: 'submitted',
+            status: 'mda_review',
             values: mergedValues,
             saved: dto.saved ?? {},
             approvals: nextApprovals,
@@ -392,29 +571,20 @@ export class ShpSubmissionsService {
           },
         });
 
-    if (year >= 2026) {
-      await this.analyticsSync.syncSubmissionToDashboard({
-        state,
-        year,
-        values: mergedValues,
-        rows: (record.rows as any) ?? dto.rows ?? null,
-      });
-    }
-
     await Promise.all([
       this.notifyRoleGroup({
-        group: 'commissioner',
+        group: 'mda',
         state,
         year,
         excludeUserId: user.id,
-        text: `${state} DHPRS has ${first ? 'submitted' : 'resubmitted'} the SHP ${year} form for your approval.`,
+        text: `${state} DHPRS has ${first ? 'submitted' : 'resubmitted'} the SHP ${year} form for MDA Officer approval.`,
       }),
       this.notifyRoleGroup({
         group: 'ngf',
         state,
         year,
         excludeUserId: user.id,
-        text: `${state} has ${first ? 'submitted' : 'resubmitted'} the SHP ${year} form to the Commissioner.`,
+        text: `${state} DHPRS ${first ? 'submitted' : 'resubmitted'} the SHP ${year} form for MDA Officer approval.`,
       }),
     ]);
 
@@ -460,6 +630,11 @@ export class ShpSubmissionsService {
           'Only the Commissioner for Health can approve sections.',
         );
       }
+      if (existing.status !== 'submitted') {
+        throw new BadRequestException(
+          'DHPRS submission and MDA Officer approval must be completed before Commissioner review.',
+        );
+      }
       if (!dto.sectionId) {
         throw new BadRequestException('sectionId is required.');
       }
@@ -470,7 +645,7 @@ export class ShpSubmissionsService {
       history.push({
         at: nowStamp,
         who: user.username,
-        what: `Approved ${dto.sectionName || dto.sectionId}`,
+        what: `Commissioner approved ${dto.sectionName || dto.sectionId}`,
       });
       return this.prisma.shp_Submission.update({
         where: { id: existing.id },
@@ -482,6 +657,11 @@ export class ShpSubmissionsService {
       if (role !== 'hch') {
         throw new ForbiddenException(
           'Only the Commissioner for Health can return sections.',
+        );
+      }
+      if (existing.status !== 'submitted') {
+        throw new BadRequestException(
+          'Only submissions awaiting Commissioner review can be returned by the Commissioner.',
         );
       }
       if (!dto.sectionId || !dto.note?.trim()) {
@@ -496,12 +676,13 @@ export class ShpSubmissionsService {
       history.push({
         at: nowStamp,
         who: user.username,
-        what: `Returned ${secName} to the DHPRS with comments`,
+        what: `Commissioner returned ${secName} to the DHPRS with comments`,
       });
       const updated = await this.prisma.shp_Submission.update({
         where: { id: existing.id },
         data: {
           status: 'returned',
+          mdaDone: {},
           approvals: nextApprovals,
           history,
           updatedBy: user.username,
@@ -529,7 +710,12 @@ export class ShpSubmissionsService {
     if (dto.action === 'final_approve') {
       if (role !== 'hch') {
         throw new ForbiddenException(
-          'Only the Commissioner for Health can give final approval.',
+          'Only the Commissioner for Health can give Commissioner approval.',
+        );
+      }
+      if (existing.status !== 'submitted') {
+        throw new BadRequestException(
+          'Submission must complete DHPRS and MDA Officer approval before Commissioner approval.',
         );
       }
       const unapproved = SECTION_IDS.filter(
@@ -537,13 +723,13 @@ export class ShpSubmissionsService {
       );
       if (unapproved.length > 0) {
         throw new BadRequestException(
-          'All six sections must be approved before final sign-off.',
+          'All six sections must be approved before Commissioner sign-off.',
         );
       }
       history.push({
         at: nowStamp,
         who: user.username,
-        what: `Approved the SHP ${year} submission for ${state}`,
+        what: `Commissioner approved SHP ${year} submission for ${state}; awaiting NGF final approval`,
       });
       const updated = await this.prisma.shp_Submission.update({
         where: { id: existing.id },
@@ -555,44 +741,182 @@ export class ShpSubmissionsService {
           updatedBy: user.username,
         },
       });
-      let syncResult: any = null;
-      if (year >= 2026) {
-        syncResult = await this.analyticsSync.syncSubmissionToDashboard({
-          state,
-          year,
-          values: ((updated.values as Record<string, any>) ?? {}) as Record<
-            string,
-            any
-          >,
-          rows: (updated.rows as any) ?? null,
-        });
-        history.push({
-          at: nowStamp,
-          who: 'System',
-          what: `Published SHP ${year} data for ${state} to Analytics Dashboard`,
-        });
-        await this.prisma.shp_Submission.update({
-          where: { id: existing.id },
-          data: { history },
-        });
-      }
       await Promise.all([
         this.notifyRoleGroup({
           group: 'officer',
           state,
           year,
           excludeUserId: user.id,
-          text: `Approved by the Commissioner. SHP ${year} data is published to the Analytics Dashboard.`,
+          text: `Approved by the Commissioner. Forwarded to NGF for final approval & dashboard publication.`,
+        }),
+        this.notifyRoleGroup({
+          group: 'mda',
+          state,
+          year,
+          excludeUserId: user.id,
+          text: `${state} SHP ${year} was approved by the Commissioner and sent to NGF for final approval.`,
         }),
         this.notifyRoleGroup({
           group: 'ngf',
           state,
           year,
           excludeUserId: user.id,
-          text: `${state} State Health Profile ${year} has been approved by the Commissioner and published to the dashboard.`,
+          text: `${state} SHP ${year} has been approved by the Commissioner and is ready for NGF final approval & publication.`,
         }),
       ]);
-      return { ...updated, history, syncResult };
+      return updated;
+    }
+
+    if (dto.action === 'mda_approve') {
+      if (role !== 'mda') {
+        throw new ForbiddenException(
+          'Only MDA Officers can grant MDA approval.',
+        );
+      }
+      if (existing.status !== 'mda_review') {
+        throw new BadRequestException(
+          'DHPRS must submit the profile before MDA Officer approval.',
+        );
+      }
+
+      const actingSections =
+        Array.isArray(user.assignedSections) && user.assignedSections.length > 0
+          ? user.assignedSections
+          : dto.sectionId
+            ? [dto.sectionId]
+            : ['mda'];
+
+      const nextMdaDone: Record<string, boolean> = { ...mdaDone };
+      actingSections.forEach((sid) => {
+        nextMdaDone[sid] = true;
+      });
+      nextMdaDone.__mdaApproved = true;
+
+      const stateMdaUsers = await this.prisma.user.findMany({
+        where: {
+          role: 'mda',
+          isActive: true,
+          state: { equals: state, mode: 'insensitive' },
+        },
+        select: { assignedSections: true },
+      });
+
+      const requiredMdaSections = Array.from(
+        new Set(
+          stateMdaUsers.flatMap((u) =>
+            Array.isArray(u.assignedSections) ? u.assignedSections : [],
+          ),
+        ),
+      );
+      const allMdaApproved =
+        requiredMdaSections.length === 0 ||
+        requiredMdaSections.every((sid) => Boolean(nextMdaDone[sid]));
+
+      const secLabel = dto.sectionName || actingSections.join(', ');
+      history.push({
+        at: nowStamp,
+        who: user.username,
+        what: allMdaApproved
+          ? `MDA Officer approved (${secLabel}); forwarded to Honourable Commissioner`
+          : `MDA Officer approved (${secLabel}); awaiting remaining MDA approvals`,
+      });
+
+      const updated = await this.prisma.shp_Submission.update({
+        where: { id: existing.id },
+        data: {
+          status: allMdaApproved ? 'submitted' : 'mda_review',
+          mdaDone: nextMdaDone,
+          history,
+          updatedBy: user.username,
+        },
+      });
+
+      if (allMdaApproved) {
+        await Promise.all([
+          this.notifyRoleGroup({
+            group: 'commissioner',
+            state,
+            year,
+            excludeUserId: user.id,
+            text: `${state} MDA Officer approved SHP ${year}. Ready for Commissioner review and approval.`,
+          }),
+          this.notifyRoleGroup({
+            group: 'officer',
+            state,
+            year,
+            excludeUserId: user.id,
+            text: `MDA Officer approved your SHP ${year} submission and forwarded it to the Commissioner.`,
+          }),
+          this.notifyRoleGroup({
+            group: 'ngf',
+            state,
+            year,
+            excludeUserId: user.id,
+            text: `${state} SHP ${year} completed MDA approval and is now with the Commissioner.`,
+          }),
+        ]);
+      }
+
+      return updated;
+    }
+
+    if (dto.action === 'mda_return_to_dhprs') {
+      if (role !== 'mda') {
+        throw new ForbiddenException(
+          'Only MDA Officers can return submissions to the DHPRS.',
+        );
+      }
+      if (existing.status !== 'mda_review') {
+        throw new BadRequestException(
+          'Submission is not currently awaiting MDA Officer approval.',
+        );
+      }
+      const trimmed = dto.note?.trim();
+      if (!trimmed) {
+        throw new BadRequestException('A comment/note is required when returning.');
+      }
+      const secId = dto.sectionId || user.assignedSections?.[0] || 'mda';
+      const secName = dto.sectionName || secId;
+      const nextApprovals = {
+        ...approvals,
+        [secId]: { st: 'returned', note: trimmed },
+      };
+      history.push({
+        at: nowStamp,
+        who: user.username,
+        what: `MDA Officer returned ${secName} to the DHPRS: "${trimmed}"`,
+      });
+      const updated = await this.prisma.shp_Submission.update({
+        where: { id: existing.id },
+        data: {
+          status: 'returned',
+          mdaDone: {},
+          approvals: nextApprovals,
+          history,
+          updatedBy: user.username,
+        },
+      });
+      await Promise.all([
+        this.notifyRoleGroup({
+          group: 'officer',
+          state,
+          year,
+          excludeUserId: user.id,
+          text: `MDA Officer (${user.username}) returned ${secName}: "${trimmed}"`,
+        }),
+        this.notifyRoleGroup({
+          group: 'ngf',
+          state,
+          year,
+          excludeUserId: user.id,
+          text: `${state}: MDA Officer returned ${secName} to the DHPRS.`,
+        }),
+      ]);
+      return updated;
+    }
+
+    if (dto.action === 'ngf_approve') {
+      return this.publishToDashboard(user, state, year);
     }
 
     if (dto.action === 'reopen_form') {
@@ -685,9 +1009,9 @@ export class ShpSubmissionsService {
   ) {
     const role = this.normalizeRole(user.role);
     const isNational = this.isNationalRole(role);
-    if (!isNational && role !== 'hch') {
+    if (!isNational) {
       throw new ForbiddenException(
-        'Only NGF Secretariat / Admins or the State Commissioner can publish data to the dashboard.',
+        'Only NGF Secretariat / Admins can give NGF final approval and publish to the dashboard.',
       );
     }
 
@@ -697,6 +1021,23 @@ export class ShpSubmissionsService {
     if (!existing) {
       throw new BadRequestException(
         `No SHP submission found for ${state} (${year}).`,
+      );
+    }
+
+    if (existing.status !== 'approved' && existing.status !== 'published') {
+      const stageReasons: Record<string, string> = {
+        draft:
+          'DHPRS must submit, MDA Officer must approve, and Commissioner must approve before NGF final approval & publishing.',
+        mda_review:
+          'MDA Officer and Commissioner must approve before NGF final approval & publishing.',
+        submitted:
+          'Honourable Commissioner for Health must approve before NGF final approval & publishing.',
+        returned:
+          'Submission was returned for corrections and must complete DHPRS resubmission, MDA Officer approval, and Commissioner approval before NGF final approval & publishing.',
+      };
+      throw new BadRequestException(
+        stageReasons[existing.status] ||
+          `Cannot publish while status is "${existing.status}". Approval chain: DHPRS -> MDA Officer -> Commissioner -> NGF.`,
       );
     }
 
@@ -717,14 +1058,42 @@ export class ShpSubmissionsService {
     history.push({
       at: nowStamp,
       who: user.username,
-      what: `Published SHP ${year} data for ${state} to Analytics Dashboard`,
+      what: `NGF final approval given & published SHP ${year} data for ${state} to Analytics Dashboard`,
     });
 
-    await this.prisma.shp_Submission.update({
+    const updated = await this.prisma.shp_Submission.update({
       where: { id: existing.id },
-      data: { history, updatedBy: user.username },
+      data: {
+        status: 'published',
+        history,
+        updatedBy: user.username,
+      },
     });
 
-    return { ok: true, ...result };
+    await Promise.all([
+      this.notifyRoleGroup({
+        group: 'officer',
+        state,
+        year,
+        excludeUserId: user.id,
+        text: `NGF gave final approval and published ${state} SHP ${year} data to the Analytics Dashboard.`,
+      }),
+      this.notifyRoleGroup({
+        group: 'mda',
+        state,
+        year,
+        excludeUserId: user.id,
+        text: `NGF gave final approval and published ${state} SHP ${year} data to the Analytics Dashboard.`,
+      }),
+      this.notifyRoleGroup({
+        group: 'commissioner',
+        state,
+        year,
+        excludeUserId: user.id,
+        text: `NGF gave final approval and published ${state} SHP ${year} data to the Analytics Dashboard.`,
+      }),
+    ]);
+
+    return { ok: true, submission: updated, ...result };
   }
 }

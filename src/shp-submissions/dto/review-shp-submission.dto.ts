@@ -15,7 +15,10 @@ export class ReviewShpSubmissionDto {
     'final_approve',
     'reopen_form',
     'mda_return',
+    'mda_approve',
+    'mda_return_to_dhprs',
     'reopen_mda',
+    'ngf_approve',
   ])
   action:
     | 'approve_section'
@@ -23,7 +26,10 @@ export class ReviewShpSubmissionDto {
     | 'final_approve'
     | 'reopen_form'
     | 'mda_return'
-    | 'reopen_mda';
+    | 'mda_approve'
+    | 'mda_return_to_dhprs'
+    | 'reopen_mda'
+    | 'ngf_approve';
 
   @IsOptional()
   @IsString()

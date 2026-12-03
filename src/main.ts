@@ -6,12 +6,29 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule);
   app.useGlobalPipes(new ValidationPipe());
   app.setGlobalPrefix('api/v1');
+  // app.enableCors({
+  //   origin: true,
+  //   methods: '*',
+  //   allowedHeaders: '*',
+  //   credentials: true,
+  // });
+  // await app.listen(process.env.PORT ?? 5000);
+
   app.enableCors({
-    origin: true,
-    methods: '*',
-    allowedHeaders: '*',
+    origin: [
+      'http://192.168.10.175:3000',
+      'http://localhost:3000',
+    ],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
     credentials: true,
   });
-  await app.listen(process.env.PORT ?? 3000);
+  const port = process.env.PORT || 7200;
+
+  await app.listen(port, '0.0.0.0');
+
+  console.log(`Backend running at http://localhost:${port}`);
+  console.log(`Network access: http://192.168.10.175:${port}`);
+
 }
 bootstrap();
