@@ -41,7 +41,7 @@ export class DashboardService {
         : '';
       if (key) data[key] = row.value;
     });
-    console.log("data", data['under_1_population']);
+    // console.log("data", data['under_1_population']);
 
 
     const hFacilities = await this.prisma.health_Facilities.findMany({

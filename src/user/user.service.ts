@@ -1,7 +1,9 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -157,23 +159,114 @@ export class UserService {
     Threat_LGA: ['state', 'lga', 'year'],
   };
 
+  private readonly officialRoleMeta: Record<
+    string,
+    { roleLabel: string; portalView: string; defaultPage: string }
+  > = {
+      dhprs: {
+        roleLabel: 'Director of Health Planning, Research & Statistics',
+        portalView: 'dhprs',
+        defaultPage: 'p1',
+      },
+      mda: {
+        roleLabel: 'MDA Officer (Guest Login)',
+        portalView: 'mda',
+        defaultPage: 'assigned',
+      },
+      hch: {
+        roleLabel: 'Honourable Commissioner for Health',
+        portalView: 'hch',
+        defaultPage: 'review',
+      },
+      ngf: {
+        roleLabel: 'NGF Health Team',
+        portalView: 'ngf',
+        defaultPage: 'dash',
+      },
+      'h-admin': {
+        roleLabel: 'Health Administrator',
+        portalView: 'h-admin',
+        defaultPage: 'dash',
+      },
+      's-admin': {
+        roleLabel: 'Super Administrator',
+        portalView: 's-admin',
+        defaultPage: 'admin',
+      },
+    };
+
+  private normalizeRole(role?: string): string {
+    const clean = (role ?? '').trim().toLowerCase();
+    if (clean === 'admin' || clean === 'administrator') {
+      return 's-admin';
+    }
+    return clean;
+  }
+
+  private buildAuthUser(user: any) {
+    const normalizedRole = this.normalizeRole(user.role);
+    const meta = this.officialRoleMeta[normalizedRole] ?? {
+      roleLabel: user.role,
+      portalView: normalizedRole || 'user',
+      defaultPage: 'dashboard',
+    };
+
+    return {
+      sub: user.id,
+      id: user.id,
+      email: user.email,
+      username: user.username,
+      role: normalizedRole,
+      roleLabel: meta.roleLabel,
+      portalView: meta.portalView,
+      defaultPage: meta.defaultPage,
+      state: user.state,
+      organization: user.organization ?? null,
+      assignedSections: Array.isArray(user.assignedSections)
+        ? user.assignedSections
+        : [],
+      isActive: user.isActive ?? true,
+      lastLoginAt: user.lastLoginAt ?? null,
+    };
+  }
+
+  assertAdminRole(reqUser: any) {
+    const role = this.normalizeRole(reqUser?.role);
+    if (!['ngf', 'h-admin', 's-admin'].includes(role)) {
+      throw new ForbiddenException(
+        'Only NGF, Health Admin, or Super Admin can manage user accounts.',
+      );
+    }
+  }
+
   async findAll() {
-    const users = await this.prisma.user.findMany();
+    const users = await this.prisma.user.findMany({
+      orderBy: { id: 'asc' },
+    });
     return { users: users.map(({ password, ...rest }) => rest) };
   }
 
   async create(data: CreateUserDto) {
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: data.email },
-    });
+    const normalizedEmail = data.email.trim().toLowerCase();
+    const existingUser = await this.findByEmail(normalizedEmail);
 
     if (existingUser) {
       throw new ConflictException('A user with this email already exists');
     }
     const hashedPassword = await bcrypt.hash(data.password, 10);
+    const normalizedRole = this.normalizeRole(data.role);
     const user = await this.prisma.user.create({
       data: {
         ...data,
+        username: data.username.trim(),
+        email: normalizedEmail,
+        role: normalizedRole,
+        state: data.state.trim(),
+        organization: data.organization?.trim() || null,
+        assignedSections: Array.isArray(data.assignedSections)
+          ? data.assignedSections
+          : [],
+        isActive: data.isActive ?? true,
         password: hashedPassword,
       },
     });
@@ -182,26 +275,215 @@ export class UserService {
   }
 
   async update(id: string, data: UpdateUserDto) {
+    const numericId = Number(id);
+    const current = await this.prisma.user.findUnique({
+      where: { id: numericId },
+    });
+    if (!current) {
+      throw new NotFoundException('User account not found');
+    }
+
     const updateData: any = { ...data };
-    if (data.password) {
-      updateData.password = await bcrypt.hash(data.password, 10);
+    if (data.username !== undefined) {
+      updateData.username = data.username.trim();
+    }
+    if (data.email !== undefined) {
+      const normalizedEmail = data.email.trim().toLowerCase();
+      if (normalizedEmail !== current.email.toLowerCase()) {
+        const conflict = await this.findByEmail(normalizedEmail);
+        if (conflict && conflict.id !== numericId) {
+          throw new ConflictException('Another user already uses this email');
+        }
+      }
+      updateData.email = normalizedEmail;
+    }
+    if (data.role !== undefined) {
+      updateData.role = this.normalizeRole(data.role);
+    }
+    if (data.state !== undefined) {
+      updateData.state = data.state.trim();
+    }
+    if (data.organization !== undefined) {
+      updateData.organization = data.organization.trim() || null;
+    }
+    if (data.password && data.password.trim()) {
+      updateData.password = await bcrypt.hash(data.password.trim(), 10);
     } else {
       delete updateData.password;
     }
-    return this.prisma.user.update({
-      where: { id: Number(id) },
+    const updated = await this.prisma.user.update({
+      where: { id: numericId },
       data: updateData,
     });
+    const { password, ...result } = updated;
+    return result;
   }
 
-  async remove(id: string) {
+  async remove(id: string, currentUserId?: number) {
+    const numericId = Number(id);
+    if (currentUserId && numericId === Number(currentUserId)) {
+      throw new BadRequestException(
+        'You cannot delete your own account while signed in.',
+      );
+    }
     return this.prisma.user.delete({
-      where: { id: Number(id) },
+      where: { id: numericId },
     });
   }
 
   async findByEmail(email: string) {
-    return await this.prisma.user.findUnique({ where: { email } });
+    const trimmed = email.trim();
+    const exactMatch = await this.prisma.user.findUnique({
+      where: { email: trimmed },
+    });
+    if (exactMatch || typeof this.prisma.user.findFirst !== 'function') {
+      return exactMatch;
+    }
+    return await this.prisma.user.findFirst({
+      where: {
+        email: {
+          equals: trimmed,
+          mode: 'insensitive',
+        },
+      },
+    });
+  }
+
+  async getProfile(userId: number) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: Number(userId) },
+    });
+    if (!user) {
+      throw new NotFoundException('User account not found');
+    }
+    if (user.isActive === false) {
+      throw new ForbiddenException('Your account has been deactivated');
+    }
+    return this.buildAuthUser(user);
+  }
+
+  async getOfficialTeam(reqUser: any, requestedState?: string) {
+    const callerRole = this.normalizeRole(reqUser?.role);
+    const isNational = ['ngf', 'h-admin', 's-admin'].includes(callerRole);
+    const targetState =
+      isNational && requestedState && requestedState !== 'All'
+        ? requestedState.trim()
+        : reqUser?.state && reqUser.state !== 'All'
+          ? String(reqUser.state).trim()
+          : 'Abia';
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        role: { in: ['mda', 'dhprs', 'hch'] },
+        state: { equals: targetState, mode: 'insensitive' },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return {
+      state: targetState,
+      team: users.map((u) => ({
+        id: u.id,
+        name: u.username,
+        email: u.email,
+        role: u.role,
+        mda: u.organization || `${targetState} State Ministry of Health`,
+        sections: u.assignedSections || [],
+        state: u.state,
+        isActive: u.isActive,
+        at: u.createdAt.toLocaleString('en-GB', {
+          day: 'numeric',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+      })),
+    };
+  }
+
+  async inviteOfficialMda(
+    reqUser: any,
+    body: {
+      name: string;
+      email: string;
+      organization: string;
+      sections: string[];
+      state?: string;
+    },
+  ) {
+    const callerRole = this.normalizeRole(reqUser?.role);
+    const isNational = ['ngf', 'h-admin', 's-admin'].includes(callerRole);
+    if (callerRole !== 'dhprs' && !isNational) {
+      throw new ForbiddenException(
+        'Only State DHPRS or NGF Admins can invite MDA officers.',
+      );
+    }
+
+    const email = (body.email || '').trim().toLowerCase();
+    const name = (body.name || '').trim();
+    const org = (body.organization || '').trim();
+    const sections = Array.isArray(body.sections)
+      ? Array.from(new Set(body.sections.filter(Boolean)))
+      : [];
+
+    if (!email || !name || !org || sections.length === 0) {
+      throw new BadRequestException(
+        'Name, email, MDA organization, and at least one assigned section are required.',
+      );
+    }
+
+    const targetState =
+      isNational && body.state && body.state !== 'All'
+        ? body.state.trim()
+        : reqUser?.state && reqUser.state !== 'All'
+          ? String(reqUser.state).trim()
+          : 'Abia';
+
+    const existing = await this.findByEmail(email);
+    const defaultPassword = process.env.SHP_SEED_PASSWORD || 'demo1234';
+    const hashedPassword = await bcrypt.hash(defaultPassword, 10);
+
+    const saved = existing
+      ? await this.prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          username: name,
+          role: 'mda',
+          state: targetState,
+          organization: org,
+          assignedSections: sections,
+          invitedById: reqUser.id,
+          isActive: true,
+        },
+      })
+      : await this.prisma.user.create({
+        data: {
+          email,
+          username: name,
+          password: hashedPassword,
+          role: 'mda',
+          state: targetState,
+          organization: org,
+          assignedSections: sections,
+          invitedById: reqUser.id,
+          isActive: true,
+        },
+      });
+
+    return {
+      id: saved.id,
+      name: saved.username,
+      email: saved.email,
+      mda: saved.organization || org,
+      sections: saved.assignedSections,
+      state: saved.state,
+      at: saved.createdAt.toLocaleString('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    };
   }
 
   async resetPassword(email: string, newPassword: string) {
@@ -211,7 +493,7 @@ export class UserService {
     }
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await this.prisma.user.update({
-      where: { email },
+      where: { id: user.id },
       data: { password: hashedPassword },
     });
     return { message: 'Password reset successfully' };
@@ -220,24 +502,35 @@ export class UserService {
   async validateUser(email: string, password: string) {
     const user = await this.findByEmail(email);
     if (!user) throw new UnauthorizedException('User not found with email');
+    if (user.isActive === false) {
+      throw new ForbiddenException('Your account has been deactivated');
+    }
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid)
       throw new UnauthorizedException('Invalid credentials');
-    return user;
+    return await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
   }
 
   async login(user: any) {
-    const payload = {
-      sub: user.id,
-      email: user.email,
-      username: user.username,
-      role: user.role,
-      state: user.state,
-    };
+    const payload = this.buildAuthUser(user);
     return {
       access_token: this.jwtService.sign(payload),
       user: payload,
     };
+  }
+
+  async officialLogin(email: string, password: string) {
+    const user = await this.validateUser(email, password);
+    const normalizedRole = this.normalizeRole(user.role);
+    if (!this.officialRoleMeta[normalizedRole]) {
+      throw new ForbiddenException(
+        'This account does not have access to the Official SHP 2027 Portal.',
+      );
+    }
+    return this.login(user);
   }
 
   async uploadFromWorkbook(workbook: XLSX.WorkBook, defaultYear?: number) {
