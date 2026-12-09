@@ -136,4 +136,153 @@ export class CloudinaryService {
       bytes: Number(data.bytes || params.buffer.length),
     };
   }
+
+  private parseCloudinaryUrl(
+    rawUrl: string,
+    expectedCloudName: string,
+  ): {
+    resourceType: 'image' | 'raw' | 'video';
+    deliveryType: string;
+    publicId: string;
+    format?: string;
+    fileName: string;
+  } | null {
+    const match = rawUrl
+      .trim()
+      .match(
+        /^https?:\/\/res\.cloudinary\.com\/([^/]+)\/(image|raw|video)\/(upload|authenticated|private)\/(?:v\d+\/)?(.+?)(?:\?.*)?$/i,
+      );
+    if (!match) return null;
+    const [, urlCloud, resourceTypeRaw, deliveryType, tail] = match;
+    if (urlCloud.toLowerCase() !== expectedCloudName.toLowerCase()) {
+      return null;
+    }
+    const resourceType = resourceTypeRaw.toLowerCase() as
+      | 'image'
+      | 'raw'
+      | 'video';
+    const fileName = decodeURIComponent(tail.split('/').pop() || 'document');
+    if (resourceType === 'raw') {
+      return {
+        resourceType,
+        deliveryType: deliveryType.toLowerCase(),
+        publicId: decodeURIComponent(tail),
+        fileName,
+      };
+    }
+    const dotIdx = tail.lastIndexOf('.');
+    const hasExt = dotIdx > tail.lastIndexOf('/');
+    const publicId = decodeURIComponent(hasExt ? tail.slice(0, dotIdx) : tail);
+    const format = hasExt ? tail.slice(dotIdx + 1).toLowerCase() : undefined;
+    return {
+      resourceType,
+      deliveryType: deliveryType.toLowerCase(),
+      publicId,
+      format,
+      fileName,
+    };
+  }
+
+  private inferMimeType(
+    headerType: string | null,
+    explicitMime?: string | null,
+    formatOrName?: string | null,
+  ): string {
+    const cleanHeader = headerType?.split(';')[0]?.trim().toLowerCase();
+    if (cleanHeader && cleanHeader !== 'application/octet-stream') {
+      return cleanHeader;
+    }
+    if (explicitMime) return explicitMime;
+    const lower = (formatOrName || '').toLowerCase();
+    if (lower.endsWith('pdf')) return 'application/pdf';
+    if (lower.endsWith('png')) return 'image/png';
+    if (lower.endsWith('jpg') || lower.endsWith('jpeg')) return 'image/jpeg';
+    if (lower.endsWith('webp')) return 'image/webp';
+    if (lower.endsWith('gif')) return 'image/gif';
+    return 'application/octet-stream';
+  }
+
+  async fetchDocumentBuffer(params: {
+    url?: string | null;
+    publicId?: string | null;
+    resourceType?: string | null;
+    mimeType?: string | null;
+    fileName?: string | null;
+  }): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
+    const { cloudName, apiKey, apiSecret } = this.resolveCredentials();
+
+    let parsed =
+      params.url ? this.parseCloudinaryUrl(params.url, cloudName) : null;
+
+    if (!parsed && params.publicId) {
+      const rt = (
+        params.resourceType === 'raw' || params.resourceType === 'video'
+          ? params.resourceType
+          : 'image'
+      ) as 'image' | 'raw' | 'video';
+      const fName = params.fileName || params.publicId.split('/').pop() || 'document';
+      const dotIdx = fName.lastIndexOf('.');
+      const format =
+        rt !== 'raw' && dotIdx !== -1
+          ? fName.slice(dotIdx + 1).toLowerCase()
+          : undefined;
+      parsed = {
+        resourceType: rt,
+        deliveryType: 'upload',
+        publicId: params.publicId,
+        format,
+        fileName: fName,
+      };
+    }
+
+    if (!parsed) {
+      throw new BadGatewayException('Valid Cloudinary document reference not found.');
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const sigEntries: Array<[string, string]> = [];
+    if (parsed.format) sigEntries.push(['format', parsed.format]);
+    sigEntries.push(['public_id', parsed.publicId]);
+    sigEntries.push(['timestamp', String(timestamp)]);
+    sigEntries.push(['type', parsed.deliveryType]);
+
+    const sigPayload =
+      sigEntries.map(([k, v]) => `${k}=${v}`).join('&') + apiSecret;
+    const signature = crypto
+      .createHash('sha1')
+      .update(sigPayload)
+      .digest('hex');
+
+    const query = new URLSearchParams({
+      api_key: apiKey,
+      ...(parsed.format ? { format: parsed.format } : {}),
+      public_id: parsed.publicId,
+      timestamp: String(timestamp),
+      type: parsed.deliveryType,
+      signature,
+    });
+
+    const downloadEndpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${parsed.resourceType}/download?${query.toString()}`;
+    const response = await fetch(downloadEndpoint);
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      throw new BadGatewayException(
+        `Unable to retrieve document from Cloudinary (HTTP ${response.status})${errBody ? `: ${errBody.slice(0, 180)}` : ''}`,
+      );
+    }
+
+    const arr = await response.arrayBuffer();
+    const fileName = params.fileName || parsed.fileName;
+    const contentType = this.inferMimeType(
+      response.headers.get('content-type'),
+      params.mimeType,
+      parsed.format || fileName,
+    );
+
+    return {
+      buffer: Buffer.from(arr),
+      contentType,
+      fileName,
+    };
+  }
 }

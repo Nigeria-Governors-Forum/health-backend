@@ -1366,6 +1366,57 @@ export class ShpSubmissionsService {
     return { state, year, total: docs.length, data: docs };
   }
 
+  async getDocumentFile(
+    user: AuthReqUser,
+    params: {
+      state?: string;
+      year?: number;
+      fieldId?: string;
+      url?: string;
+    },
+  ) {
+    const state = this.resolveTargetState(user, params.state);
+    const year = params.year ? Number(params.year) : new Date().getFullYear();
+
+    let docRecord: {
+      url: string;
+      publicId: string | null;
+      resourceType: string | null;
+      mimeType: string | null;
+      fileName: string;
+    } | null = null;
+
+    if (params.fieldId?.trim()) {
+      docRecord = await this.prisma.shp_Document.findFirst({
+        where: {
+          state: { equals: state, mode: 'insensitive' },
+          year,
+          fieldId: params.fieldId.trim(),
+        },
+        select: {
+          url: true,
+          publicId: true,
+          resourceType: true,
+          mimeType: true,
+          fileName: true,
+        },
+      });
+    }
+
+    const targetUrl = docRecord?.url || params.url?.trim() || null;
+    if (!targetUrl && !docRecord?.publicId) {
+      throw new BadRequestException('No document found to view.');
+    }
+
+    return this.cloudinary.fetchDocumentBuffer({
+      url: targetUrl,
+      publicId: docRecord?.publicId,
+      resourceType: docRecord?.resourceType,
+      mimeType: docRecord?.mimeType,
+      fileName: docRecord?.fileName,
+    });
+  }
+
   async listAll(user: AuthReqUser, yearParam?: number) {
     const isNational = this.isNationalRole(user.role);
     const year = yearParam ? Number(yearParam) : new Date().getFullYear();

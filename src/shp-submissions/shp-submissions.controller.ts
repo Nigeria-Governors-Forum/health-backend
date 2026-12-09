@@ -7,12 +7,13 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { Express } from 'express';
+import { Express, Response } from 'express';
 import { JwtAuthGuard } from 'src/user/jwt-auth.guard';
 import { ReviewShpSubmissionDto } from './dto/review-shp-submission.dto';
 import { SaveShpDraftDto } from './dto/save-shp-draft.dto';
@@ -71,6 +72,28 @@ export class ShpSubmissionsController {
       year ? Number(year) : undefined,
       sectionId,
     );
+  }
+
+  @Get('view-document')
+  async viewDocument(
+    @Req() req: any,
+    @Res() res: Response,
+    @Query('state') state?: string,
+    @Query('year') year?: string,
+    @Query('fieldId') fieldId?: string,
+    @Query('url') url?: string,
+  ) {
+    const file = await this.shpSubmissionsService.getDocumentFile(req.user, {
+      state,
+      year: year ? Number(year) : undefined,
+      fieldId,
+      url,
+    });
+    const safeName = file.fileName.replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(file.buffer);
   }
 
   @Get()
