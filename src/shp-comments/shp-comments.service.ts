@@ -275,12 +275,27 @@ export class ShpCommentsService {
     const snippet =
       trimmedText.length > 90 ? `${trimmedText.slice(0, 87)}...` : trimmedText;
 
+    const target = dto.target.trim();
+    const pageId = dto.pageId?.trim() || null;
+    if (
+      pageId === 'p8' ||
+      pageId === 'p9' ||
+      target === 'p:p8' ||
+      target === 'p:p9' ||
+      target.startsWith('f:fin_') ||
+      target.startsWith('f:pg')
+    ) {
+      throw new BadRequestException(
+        'Comments are not allowed on Health Finance and Spending by Programme pages.',
+      );
+    }
+
     const created = await this.prisma.shp_Comment.create({
       data: {
         state: resolvedState,
         year,
-        target: dto.target.trim(),
-        pageId: dto.pageId?.trim() || null,
+        target,
+        pageId,
         sectionId: dto.sectionId?.trim() || null,
         label: dto.label.trim(),
         text: trimmedText,

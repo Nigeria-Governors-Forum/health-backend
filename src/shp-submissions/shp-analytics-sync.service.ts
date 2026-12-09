@@ -97,7 +97,7 @@ const SHP_TRAINING_META = [
   'College(s) of Medicine',
   'School(s) of Nursing & Midwifery',
   'School(s) of Health Technology',
-  'Faculty/Dept. of Pharmacy',
+  'School of Pharmacy',
 ];
 
 const SHP_QUOTAS_META: Array<[string, string]> = [
@@ -116,10 +116,10 @@ const SHP_QUOTAS_META: Array<[string, string]> = [
   ['School(s) of Health Technology', 'Lab Tech'],
   ['School(s) of Health Technology', 'Medical Record Officers'],
   ['School(s) of Health Technology', 'Public Health'],
-  ['Faculty/Dept. of Pharmacy', 'Pharmacy'],
+  ['School of Pharmacy', 'Pharmacy'],
 ];
 
-const SHP_PROGRAMMES_META = [
+export const SHP_PROGRAMMES_META = [
   'Health Governance',
   'Community Engagement',
   'Essential Package of Health',
@@ -450,14 +450,14 @@ export class ShpAnalyticsSyncService {
     })).filter((r) => r.value !== null);
 
     // 7. Health Finance
-    const sbCap = numOrNull(v.sb_cap);
-    const sbRec = numOrNull(v.sb_rec);
-    const hbCap = numOrNull(v.hb_cap);
-    const hbRec = numOrNull(v.hb_rec);
-    const spCap = numOrNull(v.sp_cap);
-    const spRec = numOrNull(v.sp_rec);
-    const hpCap = numOrNull(v.hp_cap);
-    const hpRec = numOrNull(v.hp_rec);
+    const sbCap = numOrNull(v.fin_sbc ?? v.sb_cap);
+    const sbRec = numOrNull(v.fin_sbr ?? v.sb_rec);
+    const hbCap = numOrNull(v.fin_hbc ?? v.hb_cap);
+    const hbRec = numOrNull(v.fin_hbr ?? v.hb_rec);
+    const spCap = numOrNull(v.fin_spc ?? v.sp_cap);
+    const spRec = numOrNull(v.fin_spr ?? v.sp_rec);
+    const hpCap = numOrNull(v.fin_hpc ?? v.hp_cap);
+    const hpRec = numOrNull(v.fin_hpr ?? v.hp_rec);
 
     const financeRows: any[] = [];
     const pushFin = (
@@ -505,7 +505,7 @@ export class ShpAnalyticsSyncService {
       pushFin('Actual', prog, 'Programme', numOrNull(v[`pg${i}_a`]), prog);
     });
 
-    const perCapitaVal = numOrNull(v.perCapita);
+    const perCapitaVal = numOrNull(v.fin_pc ?? v.perCapita);
     const lgaPerCapitaRows = SHP_LGA_NAMES.map((l) => {
       const lPop = numOrNull(v[`lpop_${l.id}`]);
       if (lPop === null || (hbTot <= 0 && perCapitaVal === null)) return null;

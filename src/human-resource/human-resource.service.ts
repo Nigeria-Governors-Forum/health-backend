@@ -203,10 +203,10 @@ export class HumanResourceService {
       ['schoolofhealthtechnology', 'Schools of Health Technology'],
       ['schoolsofhealthtechnology', 'Schools of Health Technology'],
 
-      // Database uses School(s) of Pharmacy.
-      // Frontend displays Faculty/Dept of Pharmacy.
+      // Frontend & SHP submissions use School of Pharmacy (plus legacy Faculty/Dept of Pharmacy rows).
       ['schoolofpharmacy', 'Schools of Pharmacy'],
       ['schoolsofpharmacy', 'Schools of Pharmacy'],
+      ['facultydeptofpharmacy', 'Schools of Pharmacy'],
     ]);
 
     // Normalize institution names so differences in spaces,

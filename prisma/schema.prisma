@@ -141,6 +141,7 @@ model Access_Service_Utilization {
   source        String?
   value         Float?
   target        Float?
+  group         String?
 }
 
 model Health_Outcomes {

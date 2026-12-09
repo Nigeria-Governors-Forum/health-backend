@@ -9,13 +9,30 @@ import { SaveShpDraftDto } from './dto/save-shp-draft.dto';
 import { SubmitShpProfileDto } from './dto/submit-shp-profile.dto';
 import {
   SHP_LGA_NAMES,
+  SHP_PROGRAMMES_META,
   ShpAnalyticsSyncService,
 } from './shp-analytics-sync.service';
+
+export interface BaselineLgaItem {
+  id: string;
+  name: string;
+  wards: number | null;
+  lpop: number | null;
+}
+
+export interface BaselineCoverageMetaItem {
+  source: string | null;
+  dataYear: string | null;
+  calendarYear: number | null;
+}
 
 export interface PreviousPopulationBaseline {
   year: number;
   tpop: number | null;
   lpop: Record<string, number>;
+  lgas?: BaselineLgaItem[];
+  scorecardPrev?: Record<string, 'G' | 'R' | null>;
+  coverageMeta?: Record<string, BaselineCoverageMetaItem>;
 }
 
 export interface AuthReqUser {
@@ -170,48 +187,506 @@ export class ShpSubmissionsService {
     return (value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
   }
 
+  private getStateQueryVariants(state: string): string[] {
+    const trimmed = state.trim();
+    const norm = trimmed.toLowerCase();
+    const variants = new Set<string>([trimmed]);
+    if (norm === 'nasarawa' || norm === 'nassarawa') {
+      variants.add('Nasarawa');
+      variants.add('Nassarawa');
+    } else if (norm === 'fct' || norm === 'federal capital territory') {
+      variants.add('Federal Capital Territory');
+      variants.add('FCT');
+    }
+    return Array.from(variants);
+  }
+
+  private round2(value: number): number {
+    return Math.round(value * 100) / 100;
+  }
+
+  private matchProgrammeIndex(raw?: string | null): number {
+    const key = this.normalizeNameKey(raw);
+    if (!key) return -1;
+    const direct = SHP_PROGRAMMES_META.findIndex(
+      (p) => this.normalizeNameKey(p) === key,
+    );
+    if (direct !== -1) return direct;
+
+    const aliases: Record<string, number> = {
+      governance: 0,
+      community: 1,
+      essentialpackage: 2,
+      essentialhealthpackage: 2,
+      essentialpackageofhealthservices: 2,
+      humanresourcesforhealth: 3,
+      humanresourceforhealth: 3,
+      infrastructure: 4,
+      supply: 5,
+      his: 6,
+      healthinformationsystems: 6,
+      security: 7,
+      uhc: 8,
+      financialprotection: 8,
+      unclassified: 9,
+    };
+    return aliases[key] ?? -1;
+  }
+
+  private async getPreviousYearFinanceBaseline(
+    state: string,
+    year: number,
+    tpop: number | null,
+  ): Promise<Record<string, number>> {
+    const prevYear = year - 1;
+    const stateVariants = this.getStateQueryVariants(state);
+
+    const [prevSub, finRows, perCapitaRows] = await Promise.all([
+      this.findSubmission(state, prevYear),
+      this.prisma.health_Fin.findMany({
+        where: {
+          OR: stateVariants.map((s) => ({
+            state: { equals: s, mode: 'insensitive' as const },
+          })),
+          year: { lt: year },
+        },
+        orderBy: { year: 'desc' },
+      }),
+      this.prisma.lGA_Per_Capita.findMany({
+        where: {
+          OR: stateVariants.map((s) => ({
+            state: { equals: s, mode: 'insensitive' as const },
+          })),
+          year: { lt: year },
+        },
+        orderBy: { year: 'desc' },
+      }),
+    ]);
+
+    const finYears = finRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const finTargetYear = finYears.length
+      ? finYears.includes(prevYear)
+        ? prevYear
+        : Math.max(...finYears)
+      : prevYear;
+    const scopedFinRows = finRows.filter((r) => r.year === finTargetYear);
+
+    const pcYears = perCapitaRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const pcTargetYear = pcYears.length
+      ? pcYears.includes(prevYear)
+        ? prevYear
+        : Math.max(...pcYears)
+      : prevYear;
+    const scopedPerCapitaRows = perCapitaRows.filter(
+      (r) => r.year === pcTargetYear,
+    );
+
+    const result: Record<string, number> = {};
+    const prevSubValues = ((prevSub?.values as Record<string, any>) ??
+      {}) as Record<string, any>;
+
+    // 1. Copy any explicit finance values saved on the prior year's SHP submission
+    const financeKeys = [
+      'fin_sb',
+      'fin_sbc',
+      'fin_sbr',
+      'fin_hb',
+      'fin_hbc',
+      'fin_hbr',
+      'fin_sp',
+      'fin_spc',
+      'fin_spr',
+      'fin_hp',
+      'fin_hpc',
+      'fin_hpr',
+      'fin_pc',
+      'fin_phc',
+      'fin_shc',
+    ];
+    for (const k of financeKeys) {
+      if (typeof prevSubValues[k] === 'number' && Number.isFinite(prevSubValues[k])) {
+        result[k] = prevSubValues[k];
+      }
+    }
+    SHP_PROGRAMMES_META.forEach((_, idx) => {
+      for (const suffix of ['b', 'a'] as const) {
+        const key = `pg${idx}_${suffix}`;
+        if (
+          typeof prevSubValues[key] === 'number' &&
+          Number.isFinite(prevSubValues[key])
+        ) {
+          result[key] = prevSubValues[key];
+        }
+      }
+    });
+
+    // 2. Hydrate from previous year's uploaded/synced Health_Fin analytics rows
+    const moneyRows = scopedFinRows.filter((row) => {
+      const cat = (row.category ?? '').toLowerCase();
+      const ind = (row.indicator ?? '').toLowerCase();
+      return (
+        typeof row.value === 'number' &&
+        Number.isFinite(row.value) &&
+        cat !== 'indicator' &&
+        !ind.includes('%')
+      );
+    });
+
+    if (moneyRows.length > 0) {
+      const maxAbs = Math.max(
+        ...moneyRows.map((r) => Math.abs(Number(r.value) || 0)),
+      );
+      // Excel uploads store raw Naira (e.g. 19,353,415,140), while SHP sync stores ₦ billions (< 100,000).
+      const divisor = maxAbs >= 100_000 ? 1_000_000_000 : 1;
+      const toBn = (v: number) => this.round2(v / divisor);
+
+      let sbc = 0;
+      let hasSbc = false;
+      let sbr = 0;
+      let hasSbr = false;
+      let sbTotalOnly = 0;
+      let hasSbTotalOnly = false;
+
+      let hbc = 0;
+      let hasHbc = false;
+      let hbr = 0;
+      let hasHbr = false;
+      let hbTotalOnly = 0;
+      let hasHbTotalOnly = false;
+
+      let spc = 0;
+      let hasSpc = false;
+      let spr = 0;
+      let hasSpr = false;
+      let spTotalOnly = 0;
+      let hasSpTotalOnly = false;
+
+      let hpc = 0;
+      let hasHpc = false;
+      let hpr = 0;
+      let hasHpr = false;
+      let hpTotalOnly = 0;
+      let hasHpTotalOnly = false;
+
+      let phc = 0;
+      let hasPhc = false;
+      let shc = 0;
+      let hasShc = false;
+
+      const progTotals: Record<string, number> = {};
+
+      for (const row of moneyRows) {
+        const val = toBn(Number(row.value));
+        const cat = (row.category ?? '').trim().toLowerCase();
+        const ind = (row.indicator ?? '').trim().toLowerCase();
+        const exp = (row.expenditure_type ?? '').trim().toLowerCase();
+        const prog = (row.program_classification ?? '').trim();
+
+        const isBudgeted = cat.includes('budget');
+        const isActual =
+          cat === 'actual' ||
+          cat.includes('perf') ||
+          cat.includes('spend') ||
+          cat.includes('exp');
+
+        const isCap = exp === 'capital' || exp.includes('cap');
+        const isRec =
+          exp === 'recurrent' ||
+          exp === 'overhead' ||
+          exp === 'personnel' ||
+          exp.includes('rec') ||
+          exp.includes('over') ||
+          exp.includes('pers');
+
+        if (ind === 'state budget') {
+          if (isBudgeted) {
+            if (isCap) {
+              sbc += val;
+              hasSbc = true;
+            } else if (isRec) {
+              sbr += val;
+              hasSbr = true;
+            } else {
+              sbTotalOnly += val;
+              hasSbTotalOnly = true;
+            }
+          } else if (isActual) {
+            if (isCap) {
+              spc += val;
+              hasSpc = true;
+            } else if (isRec) {
+              spr += val;
+              hasSpr = true;
+            } else {
+              spTotalOnly += val;
+              hasSpTotalOnly = true;
+            }
+          }
+        } else if (ind === 'health budget') {
+          if (isBudgeted) {
+            if (isCap) {
+              hbc += val;
+              hasHbc = true;
+            } else if (isRec) {
+              hbr += val;
+              hasHbr = true;
+            } else {
+              hbTotalOnly += val;
+              hasHbTotalOnly = true;
+            }
+          } else if (isActual) {
+            if (isCap) {
+              hpc += val;
+              hasHpc = true;
+            } else if (isRec) {
+              hpr += val;
+              hasHpr = true;
+            } else {
+              hpTotalOnly += val;
+              hasHpTotalOnly = true;
+            }
+          }
+        }
+
+        // Care level rows if explicitly tagged
+        const careSource = `${ind} ${exp} ${prog.toLowerCase()}`;
+        if (isBudgeted) {
+          if (
+            careSource.includes('phc') ||
+            careSource.includes('primary health')
+          ) {
+            phc += val;
+            hasPhc = true;
+          } else if (
+            careSource.includes('shc') ||
+            careSource.includes('thc') ||
+            careSource.includes('secondary') ||
+            careSource.includes('tertiary')
+          ) {
+            shc += val;
+            hasShc = true;
+          }
+        }
+
+        // Programme classification rows
+        const progIdx = this.matchProgrammeIndex(prog || row.indicator);
+        if (progIdx !== -1) {
+          if (isBudgeted) {
+            const k = `pg${progIdx}_b`;
+            progTotals[k] = this.round2((progTotals[k] ?? 0) + val);
+          } else if (isActual) {
+            const k = `pg${progIdx}_a`;
+            progTotals[k] = this.round2((progTotals[k] ?? 0) + val);
+          }
+        }
+      }
+
+      const setIfMissing = (key: string, val: number) => {
+        if (result[key] === undefined) {
+          result[key] = this.round2(val);
+        }
+      };
+
+      if (hasSbc) setIfMissing('fin_sbc', sbc);
+      if (hasSbr) setIfMissing('fin_sbr', sbr);
+      if (hasSbc || hasSbr) {
+        setIfMissing('fin_sb', sbc + sbr);
+      } else if (hasSbTotalOnly) {
+        setIfMissing('fin_sb', sbTotalOnly);
+      }
+
+      if (hasHbc) setIfMissing('fin_hbc', hbc);
+      if (hasHbr) setIfMissing('fin_hbr', hbr);
+      if (hasHbc || hasHbr) {
+        setIfMissing('fin_hb', hbc + hbr);
+      } else if (hasHbTotalOnly) {
+        setIfMissing('fin_hb', hbTotalOnly);
+      }
+
+      if (hasSpc) setIfMissing('fin_spc', spc);
+      if (hasSpr) setIfMissing('fin_spr', spr);
+      if (hasSpc || hasSpr) {
+        setIfMissing('fin_sp', spc + spr);
+      } else if (hasSpTotalOnly) {
+        setIfMissing('fin_sp', spTotalOnly);
+      }
+
+      if (hasHpc) setIfMissing('fin_hpc', hpc);
+      if (hasHpr) setIfMissing('fin_hpr', hpr);
+      if (hasHpc || hasHpr) {
+        setIfMissing('fin_hp', hpc + hpr);
+      } else if (hasHpTotalOnly) {
+        setIfMissing('fin_hp', hpTotalOnly);
+      }
+
+      if (hasPhc) setIfMissing('fin_phc', phc);
+      if (hasShc) setIfMissing('fin_shc', shc);
+
+      for (const [k, val] of Object.entries(progTotals)) {
+        setIfMissing(k, val);
+      }
+    }
+
+    // 3. Per capita in Naira
+    if (result.fin_pc === undefined) {
+      if (typeof result.fin_hb === 'number' && tpop && tpop > 0) {
+        result.fin_pc = this.round2((result.fin_hb * 1_000_000_000) / tpop);
+      } else if (scopedPerCapitaRows.length > 0) {
+        const validPc = scopedPerCapitaRows
+          .map((r) => Number(r.per_capita))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        if (validPc.length > 0) {
+          const avg = validPc.reduce((a, b) => a + b, 0) / validPc.length;
+          result.fin_pc = this.round2(avg);
+        }
+      }
+    }
+
+    return result;
+  }
+
+  private mergeFinancePrefill(
+    values: Record<string, any>,
+    financeBaseline: Record<string, number>,
+  ): Record<string, any> {
+    const merged: Record<string, any> = { ...values };
+    for (const [key, val] of Object.entries(financeBaseline)) {
+      if (merged[key] === undefined || merged[key] === null) {
+        merged[key] = val;
+      }
+    }
+    return merged;
+  }
+
   private async getPreviousYearPopulationBaseline(
     state: string,
     year: number,
   ): Promise<PreviousPopulationBaseline> {
     const prevYear = year - 1;
+    const stateVariants = this.getStateQueryVariants(state);
+    const stateOr = stateVariants.map((s) => ({
+      state: { equals: s, mode: 'insensitive' as const },
+    }));
+
     const [prevSub, demRows, lgaRows] = await Promise.all([
       this.findSubmission(state, prevYear),
       this.prisma.demography.findMany({
         where: {
-          state: { equals: state, mode: 'insensitive' },
-          year: prevYear,
+          OR: stateOr,
+          year: { lt: year },
         },
-        select: { indicator: true, value: true },
+        orderBy: { year: 'desc' },
+        select: { year: true, indicator: true, value: true },
       }),
       this.prisma.demography_LGA.findMany({
         where: {
-          state: { equals: state, mode: 'insensitive' },
-          year: prevYear,
+          OR: stateOr,
+          year: { lt: year },
         },
-        select: { lga: true, lga_population: true },
+        orderBy: [{ year: 'desc' }, { lga: 'asc' }],
+        select: {
+          year: true,
+          lga: true,
+          lga_population: true,
+          number_of_wards: true,
+        },
       }),
     ]);
 
     const prevSubValues = ((prevSub?.values as Record<string, any>) ??
       {}) as Record<string, any>;
 
-    const lgaPopByName = new Map<string, number>();
-    for (const row of lgaRows) {
-      const key = this.normalizeNameKey(row.lga);
-      if (
-        key &&
+    const lgaYears = lgaRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    // Prefer full prior baseline year (when prevYear has a partial test sync of 0/1 row vs full 2025 set, pick year with most rows or max year)
+    let lgaTargetYear = prevYear;
+    if (lgaYears.length > 0) {
+      const countsByYear = new Map<number, number>();
+      for (const y of lgaYears) {
+        countsByYear.set(y, (countsByYear.get(y) ?? 0) + 1);
+      }
+      const uniqueYearsDesc = Array.from(new Set(lgaYears)).sort((a, b) => b - a);
+      const maxCount = Math.max(...Array.from(countsByYear.values()));
+      lgaTargetYear =
+        uniqueYearsDesc.find((y) => (countsByYear.get(y) ?? 0) >= maxCount * 0.8) ??
+        uniqueYearsDesc[0];
+    }
+
+    const scopedLgaRows = lgaRows.filter(
+      (r) =>
+        (r.year ?? lgaTargetYear) === lgaTargetYear &&
+        r.lga &&
+        r.lga.trim() !== '' &&
+        this.normalizeNameKey(r.lga) !== 'total',
+    );
+
+    const uniqueLgaMap = new Map<
+      string,
+      { name: string; wards: number | null; lpop: number | null }
+    >();
+    for (const row of scopedLgaRows) {
+      const name = row.lga!.trim();
+      const key = this.normalizeNameKey(name);
+      if (!key) continue;
+      const existingEntry = uniqueLgaMap.get(key);
+      const pop =
         typeof row.lga_population === 'number' &&
         Number.isFinite(row.lga_population) &&
-        row.lga_population > 0 &&
-        !lgaPopByName.has(key)
-      ) {
-        lgaPopByName.set(key, Math.round(row.lga_population));
+        row.lga_population > 0
+          ? Math.round(row.lga_population)
+          : null;
+      const wards =
+        typeof row.number_of_wards === 'number' &&
+        Number.isFinite(row.number_of_wards) &&
+        row.number_of_wards >= 0
+          ? Math.round(row.number_of_wards)
+          : null;
+      if (!existingEntry) {
+        uniqueLgaMap.set(key, { name, wards, lpop: pop });
+      } else {
+        if (existingEntry.lpop === null && pop !== null) existingEntry.lpop = pop;
+        if (existingEntry.wards === null && wards !== null)
+          existingEntry.wards = wards;
       }
     }
 
+    const staticAbiaIdByNorm = new Map(
+      SHP_LGA_NAMES.map((l) => [this.normalizeNameKey(l.name), l.id]),
+    );
+    const sortedLgaEntries = Array.from(uniqueLgaMap.entries()).sort((a, b) =>
+      a[1].name.localeCompare(b[1].name),
+    );
+    const isAbia = this.normalizeNameKey(state) === 'abia';
+
+    const lgas: BaselineLgaItem[] =
+      sortedLgaEntries.length > 0
+        ? sortedLgaEntries.map(([normKey, entry], idx) => {
+            const id =
+              (isAbia ? staticAbiaIdByNorm.get(normKey) : undefined) ??
+              `l${String(idx + 1).padStart(2, '0')}`;
+            return {
+              id,
+              name: entry.name,
+              wards: entry.wards,
+              lpop: entry.lpop,
+            };
+          })
+        : isAbia
+          ? SHP_LGA_NAMES.map((l) => ({
+              id: l.id,
+              name: l.name,
+              wards: null,
+              lpop: null,
+            }))
+          : [];
+
     const lpop: Record<string, number> = {};
-    for (const l of SHP_LGA_NAMES) {
+    for (const l of lgas) {
       const fromSub = prevSubValues[`lpop_${l.id}`];
       if (
         typeof fromSub === 'number' &&
@@ -221,9 +696,8 @@ export class ShpSubmissionsService {
         lpop[l.id] = Math.round(fromSub);
         continue;
       }
-      const fromDb = lgaPopByName.get(this.normalizeNameKey(l.name));
-      if (typeof fromDb === 'number') {
-        lpop[l.id] = fromDb;
+      if (typeof l.lpop === 'number' && l.lpop > 0) {
+        lpop[l.id] = l.lpop;
       }
     }
 
@@ -252,7 +726,14 @@ export class ShpSubmissionsService {
       }
     }
 
-    return { year: prevYear, tpop, lpop };
+    const demYears = demRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const baselineYear = demYears.length
+      ? Math.max(...demYears)
+      : lgaTargetYear;
+
+    return { year: baselineYear, tpop, lpop, lgas };
   }
 
   private mergePopulationPrefill(
@@ -272,6 +753,355 @@ export class ShpSubmissionsService {
         merged[key] = pop;
       }
     }
+    for (const l of baseline.lgas ?? []) {
+      const wKey = `lwd_${l.id}`;
+      if ((merged[wKey] === undefined || merged[wKey] === null) && l.wards !== null) {
+        merged[wKey] = l.wards;
+      }
+    }
+    return merged;
+  }
+
+  private async getPreviousYearGeneralPrefill(
+    state: string,
+    year: number,
+    baseline: PreviousPopulationBaseline,
+  ): Promise<{
+    values: Record<string, any>;
+    rows: { fl: Array<{ k: string; ngf: boolean }>; pr: Array<{ k: string; ngf: boolean }> };
+    scorecardPrev: Record<string, 'G' | 'R' | null>;
+    coverageMeta: Record<string, BaselineCoverageMetaItem>;
+  }> {
+    const stateVariants = this.getStateQueryVariants(state);
+    const stateOr = stateVariants.map((s) => ({
+      state: { equals: s, mode: 'insensitive' as const },
+    }));
+
+    const [demRows, trRows, quotaRows, scRows, covRows, outRows, flRows, prRows] =
+      await Promise.all([
+        this.prisma.demography.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: { year: 'desc' },
+          select: { year: true, indicator: true, value: true },
+        }),
+        this.prisma.health_Training_Institutions.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: { year: 'desc' },
+        }),
+        this.prisma.admission_Quota.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: { year: 'desc' },
+        }),
+        this.prisma.scorecards.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: { year: 'desc' },
+        }),
+        this.prisma.access_Service_Utilization.findMany({
+          where: { OR: stateOr, calendar_year: { lt: year } },
+          orderBy: { calendar_year: 'desc' },
+        }),
+        this.prisma.health_Outcomes.findMany({
+          where: { OR: stateOr, calendar_year: { lt: year } },
+          orderBy: { calendar_year: 'desc' },
+        }),
+        this.prisma.flagship_Project.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: [{ year: 'desc' }, { id: 'asc' }],
+        }),
+        this.prisma.partners_Mapping.findMany({
+          where: { OR: stateOr, year: { lt: year } },
+          orderBy: [{ year: 'desc' }, { id: 'asc' }],
+        }),
+      ]);
+
+    const values: Record<string, any> = {};
+    const scorecardPrev: Record<string, 'G' | 'R' | null> = {};
+    const coverageMeta: Record<string, BaselineCoverageMetaItem> = {};
+
+    // 1. Page 1 fixed Demography metrics (yr, land, nlga, nward) — ordered desc so latest prior year fills each metric
+    for (const r of demRows) {
+      if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
+      const k = this.normalizeNameKey(r.indicator);
+      if (k === 'yearcreated' || k === 'yearofcreation') {
+        if (values.yr === undefined) values.yr = Math.round(r.value);
+      } else if (k === 'landmass' || k === 'landmasskm2') {
+        if (values.land === undefined) values.land = Math.round(r.value);
+      } else if (k === 'lgas' || k === 'localgovernmentareas') {
+        if (values.nlga === undefined) values.nlga = Math.round(r.value);
+      } else if (k === 'politicalwards' || k === 'wards') {
+        if (values.nward === undefined) values.nward = Math.round(r.value);
+      }
+    }
+    if (values.nlga === undefined && baseline.lgas && baseline.lgas.length > 0) {
+      values.nlga = baseline.lgas.length;
+    }
+    if (values.nward === undefined && baseline.lgas && baseline.lgas.length > 0) {
+      const wardSum = baseline.lgas.reduce((acc, l) => acc + (l.wards ?? 0), 0);
+      if (wardSum > 0) values.nward = wardSum;
+    }
+
+    // 2. Page 7 Training Institutions (0: College of Medicine, 1: Nursing & Midwifery, 2: Health Technology, 3: Pharmacy)
+    const trYears = trRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const trTargetYear = trYears.length ? Math.max(...trYears) : null;
+    if (trTargetYear !== null) {
+      for (const r of trRows.filter((row) => row.year === trTargetYear)) {
+        if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
+        const inst = (r.institution ?? '').toLowerCase();
+        const own = (r.ownership ?? '').toLowerCase();
+        const isPub = own.includes('pub');
+        const isPvt = own.includes('priv') || own.includes('pvt');
+        if (!isPub && !isPvt) continue;
+
+        let idx = -1;
+        if (inst.includes('medicine')) idx = 0;
+        else if (inst.includes('nursing')) idx = 1;
+        else if (inst.includes('health tech')) idx = 2;
+        else if (inst.includes('pharmacy')) idx = 3;
+
+        if (idx !== -1) {
+          const fieldId = `tr${idx}_${isPub ? 'pub' : 'pvt'}`;
+          values[fieldId] = (values[fieldId] ?? 0) + Math.round(r.value);
+        }
+      }
+    }
+
+    // 3. Page 7 Admission Quotas (q0..q12)
+    const qYears = quotaRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const qTargetYear = qYears.length ? Math.max(...qYears) : null;
+    if (qTargetYear !== null) {
+      for (const r of quotaRows.filter((row) => row.year === qTargetYear)) {
+        if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
+        const fac = this.normalizeNameKey(r.faculty);
+        let qIdx = -1;
+        if (fac === 'medicine') qIdx = 0;
+        else if (fac === 'dentistry') qIdx = 1;
+        else if (fac === 'nursing') qIdx = 2;
+        else if (fac === 'midwifery') qIdx = 3;
+        else if (fac === 'nursinguniversitygraduates') qIdx = 4;
+        else if (
+          fac === 'communityhealthextensionworkers' ||
+          fac === 'communityhealthextentionworkers'
+        )
+          qIdx = 5;
+        else if (
+          fac === 'juniorcommunityhealthextensionworkers' ||
+          fac === 'juniorcommunityhealthextentionworkers'
+        )
+          qIdx = 6;
+        else if (fac === 'pharmtech' || fac === 'pharmacytechnicians') qIdx = 7;
+        else if (fac === 'dentaltechnician') qIdx = 8;
+        else if (fac === 'labtech' || fac === 'medicallaboratorytechnicians')
+          qIdx = 9;
+        else if (fac === 'medicalrecordofficers') qIdx = 10;
+        else if (fac === 'publichealth') qIdx = 11;
+        else if (fac === 'pharmacy') qIdx = 12;
+
+        if (qIdx !== -1) {
+          const key = `q${qIdx}`;
+          values[key] = (values[key] ?? 0) + Math.round(r.value);
+        }
+      }
+    }
+
+    // 4. Scorecards (Health Insurance, Nutrition, SDSS, PHC, HMIS)
+    const scorecardMatchers: Array<{ scId: string; idx: number; keys: string[] }> = [
+      { scId: 'hi', idx: 0, keys: ['sshiaestablished', 'existenceofastatesocialhealthinsuranceagency'] },
+      { scId: 'hi', idx: 1, keys: ['mandatoryhealthinsurance', 'healthinsurancemademandatory'] },
+      { scId: 'hi', idx: 2, keys: ['equityfundsreleased', 'atleast67equityfundsrelease'] },
+      { scId: 'hi', idx: 3, keys: ['governmentformalsectorcontribution', 'governmentcontributionforformalsectorreleased'] },
+      { scId: 'hi', idx: 4, keys: ['employeeformalsectorcontribution', 'employeecontributionforformalsector'] },
+      { scId: 'nu', idx: 0, keys: ['existenceofstatecommitteeonfoodandnutrition'] },
+      { scId: 'nu', idx: 1, keys: ['presenceofnutritiondepartmentsinrelevantmdas'] },
+      { scId: 'nu', idx: 2, keys: ['existenceofstatecouncilonnutrition'] },
+      { scId: 'nu', idx: 3, keys: ['existenceoflocalgovernmentcommitteeonfoodandnutrition'] },
+      { scId: 'nu', idx: 4, keys: ['availabilityofmultisectoralactionplanofactionfornutritionmspan', 'availabilityofmultisectoralactionplanfornutrition'] },
+      { scId: 'nu', idx: 5, keys: ['approvedsixmonthspaidmaternityleave'] },
+      { scId: 'nu', idx: 6, keys: ['availabilityofgovernmentownedcreche'] },
+      { scId: 'nu', idx: 7, keys: ['budgetlinefornutritioninkeymdas'] },
+      { scId: 'nu', idx: 8, keys: ['releaseoffundsfornutrition'] },
+      { scId: 'ds', idx: 0, keys: ['establishmentofboard', 'statehasestablishedanautonomousdmabackedbylaw'] },
+      { scId: 'ds', idx: 1, keys: ['capitalizeddma', 'drugmanagementagencyiscapitalised'] },
+      { scId: 'ds', idx: 2, keys: ['atleast60ofthefocalwardphcsiscapitalized', 'atleast60ofthefocalwardphcsiscapitalised'] },
+      { scId: 'ds', idx: 3, keys: ['singlesupplychain', 'statehasasinglesupplychainsystem'] },
+      { scId: 'ds', idx: 4, keys: ['warehousing', 'dmahaspharmagradewarehousewithadequatecapacity'] },
+      { scId: 'ds', idx: 5, keys: ['owneroflastmile', 'statemanageslastmiledelivery'] },
+      { scId: 'ph', idx: 0, keys: ['phcperformancereview', 'phcperformancereviewconductedandpresentedatsecmeeting'] },
+      { scId: 'ph', idx: 1, keys: ['statehealthbudgetinformedbyaopandlinkedtosshdp'] },
+      { scId: 'ph', idx: 2, keys: ['availabilityofadequateandequitablydistributedessentialhealthworkers'] },
+      { scId: 'ph', idx: 3, keys: ['availabilityofcoresetofessentialhealthcommoditiesinwardfocalfacilities'] },
+      { scId: 'ph', idx: 4, keys: ['coverageofessentialhealthservicesinwardfocalphcs'] },
+      { scId: 'hm', idx: 0, keys: ['80facilityondhis2', 'atleast80offacilitiesondhis2'] },
+      { scId: 'hm', idx: 1, keys: ['quarterlyperformancereviewsconducted', 'quarterlyperformancereviewconducted'] },
+      { scId: 'hm', idx: 2, keys: ['functionalhealthdatacommittee', 'functionalityofhealthdataconsultativecommittee'] },
+      { scId: 'hm', idx: 3, keys: ['functionaldatacentre', 'availabilityofdatacentrewithatleastthreecomputersacentralscreenandstaffcapacity'] },
+      { scId: 'hm', idx: 4, keys: ['nhmisreportingrate80', 'nhmisreportingrateofatleast80'] },
+    ];
+    for (const r of scRows) {
+      const indKey = this.normalizeNameKey(r.indicator);
+      if (!indKey) continue;
+      const match = scorecardMatchers.find((m) => m.keys.includes(indKey));
+      if (!match) continue;
+      const key = `sc_${match.scId}_${match.idx}`;
+      if (scorecardPrev[key] !== undefined) continue;
+      const rawVal = (r.value ?? '').trim().toLowerCase();
+      if (rawVal === 'yes' || rawVal === '1' || rawVal === 'met') {
+        scorecardPrev[key] = 'G';
+        if (values[key] === undefined) {
+          values[key] = 'Met';
+          const evKey = `ev_${match.scId}_${match.idx}`;
+          const refYear = r.year ?? year - 1;
+          values[evKey] = `NGF evidence on file (${refYear} edition)`;
+        }
+      } else if (rawVal === 'no' || rawVal === '0' || rawVal === 'not met' || rawVal.includes('missing')) {
+        scorecardPrev[key] = 'R';
+      }
+    }
+
+    // 5. Page 16 Service Utilization / Coverage (cov_*)
+    const covMatchers: Array<{ key: string; unit: '%' | 'count'; indicators: string[] }> = [
+      { key: 'cov_ancs', unit: '%', indicators: ['1stancvisit', 'ancfromskilledprovider'] },
+      { key: 'cov_anc4', unit: '%', indicators: ['4thancvisit', 'anc4visits'] },
+      { key: 'cov_sba', unit: '%', indicators: ['deliverybyskilledprovider'] },
+      { key: 'cov_fdel', unit: '%', indicators: ['deliveryinhealthfacility'] },
+      { key: 'cov_p1', unit: '%', indicators: ['penta1'] },
+      { key: 'cov_p3', unit: '%', indicators: ['penta3'] },
+      { key: 'cov_mcpr', unit: '%', indicators: ['contraceptiveprevalenceratemodern'] },
+      { key: 'cov_unmet', unit: '%', indicators: ['unmetneedforfamilyplanning'] },
+      { key: 'cov_ebf', unit: '%', indicators: ['exclusivebreastfeeding', 'exclusivebreastfeedingrate'] },
+      { key: 'cov_mal', unit: '%', indicators: ['malariaprevalence'] },
+      { key: 'cov_ipt3', unit: '%', indicators: ['ipt3coverage'] },
+      { key: 'cov_dm', unit: 'count', indicators: ['newcasesofdiabetesmellitus'] },
+      { key: 'cov_htn', unit: 'count', indicators: ['newcasesofhypertension'] },
+    ];
+    const sortedCovRows = [...covRows].sort((a, b) => {
+      if (a.calendar_year === 2025 && b.calendar_year !== 2025) return -1;
+      if (b.calendar_year === 2025 && a.calendar_year !== 2025) return 1;
+      return (b.calendar_year ?? 0) - (a.calendar_year ?? 0);
+    });
+    for (const r of sortedCovRows) {
+      if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
+      const indKey = this.normalizeNameKey(r.indicator);
+      const match = covMatchers.find((m) => m.indicators.includes(indKey));
+      if (!match || values[match.key] !== undefined) continue;
+      if (match.unit === '%') {
+        const pct = Math.abs(r.value) <= 1 ? r.value * 100 : r.value;
+        values[match.key] = Math.round(pct * 10) / 10;
+      } else {
+        values[match.key] = Math.round(r.value);
+      }
+      coverageMeta[match.key] = {
+        source: r.source?.trim() || null,
+        dataYear: r.data_year?.trim() || null,
+        calendarYear: r.calendar_year ?? null,
+      };
+    }
+
+    // 6. Page 17 Health Outcomes (out_*)
+    const outMatchers: Array<{ key: string; indicators: string[] }> = [
+      { key: 'out_zd', indicators: ['zerodose', 'zerodosechildren12to23months'] },
+      { key: 'out_stunt', indicators: ['childrenwithstunting'] },
+      { key: 'out_waste', indicators: ['childrenwithwasting'] },
+      { key: 'out_imr', indicators: ['infantmortalityrate', 'infantmortality'] },
+      { key: 'out_u5mr', indicators: ['under5mortalityrate', 'under5mortality'] },
+    ];
+    for (const r of outRows) {
+      if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
+      const indKey = this.normalizeNameKey(r.indicator);
+      const match = outMatchers.find((m) => m.indicators.includes(indKey));
+      if (!match || values[match.key] !== undefined) continue;
+      values[match.key] = Math.round(r.value);
+    }
+
+    // 7. Page 18 Flagship Projects & Page 19 Partners Mapping
+    const flYears = flRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const flTargetYear = flYears.length ? Math.max(...flYears) : null;
+    const scopedFlRows =
+      flTargetYear !== null ? flRows.filter((r) => r.year === flTargetYear) : [];
+    const fl: Array<{ k: string; ngf: boolean }> = [];
+    scopedFlRows.forEach((row, idx) => {
+      if (!row.project) return;
+      const k = `f${idx + 1}`;
+      fl.push({ k, ngf: true });
+      values[`fl_${k}_name`] = row.project;
+      if (row.description) {
+        const impMarker = row.description.indexOf(' Impact: ');
+        if (impMarker !== -1) {
+          values[`fl_${k}_desc`] = row.description.slice(0, impMarker).trim();
+          values[`fl_${k}_imp`] = row.description.slice(impMarker + ' Impact: '.length).trim();
+        } else {
+          values[`fl_${k}_desc`] = row.description.trim();
+        }
+      }
+    });
+
+    const prYears = prRows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    const prTargetYear = prYears.length ? Math.max(...prYears) : null;
+    const scopedPrRows =
+      prTargetYear !== null ? prRows.filter((r) => r.year === prTargetYear) : [];
+    const lgaByNorm = new Map(
+      (baseline.lgas ?? []).map((l) => [this.normalizeNameKey(l.name), l.id]),
+    );
+    const pr: Array<{ k: string; ngf: boolean }> = [];
+    scopedPrRows.forEach((row, idx) => {
+      if (!row.partner) return;
+      const k = `r${idx + 1}`;
+      pr.push({ k, ngf: true });
+      values[`pr_${k}_name`] = row.partner.trim();
+      if (row.intervention_area) {
+        values[`pr_${k}_area`] = row.intervention_area.trim();
+      }
+      const covRaw = (row.coverage_area ?? '').trim();
+      if (covRaw) {
+        const numCov = Number(covRaw);
+        const totalLgas = baseline.lgas?.length ?? 0;
+        if (
+          (Number.isFinite(numCov) && totalLgas > 0 && numCov >= totalLgas) ||
+          covRaw.toLowerCase().startsWith('all ')
+        ) {
+          values[`pr_${k}_lgas`] = (baseline.lgas ?? []).map((l) => l.id);
+        } else if (covRaw.includes(',') || lgaByNorm.has(this.normalizeNameKey(covRaw))) {
+          const matchedIds = covRaw
+            .split(',')
+            .map((part) => lgaByNorm.get(this.normalizeNameKey(part)))
+            .filter((id): id is string => Boolean(id));
+          if (matchedIds.length > 0) {
+            values[`pr_${k}_lgas`] = matchedIds;
+          }
+        }
+      }
+    });
+
+    return {
+      values,
+      rows: { fl, pr },
+      scorecardPrev,
+      coverageMeta,
+    };
+  }
+
+  private mergeGeneralPrefill(
+    values: Record<string, any>,
+    prefillValues: Record<string, any>,
+  ): Record<string, any> {
+    const merged: Record<string, any> = { ...values };
+    const authoritativeNgfPrefixes = ['cov_', 'out_'];
+    const authoritativeNgfExact = new Set(['yr', 'land', 'nlga', 'nward']);
+    for (const [key, val] of Object.entries(prefillValues)) {
+      const isAuthoritativeNgf =
+        authoritativeNgfExact.has(key) ||
+        authoritativeNgfPrefixes.some((p) => key.startsWith(p));
+      if (isAuthoritativeNgf || merged[key] === undefined || merged[key] === null) {
+        merged[key] = val;
+      }
+    }
     return merged;
   }
 
@@ -282,17 +1112,32 @@ export class ShpSubmissionsService {
       this.findSubmission(state, year),
       this.getPreviousYearPopulationBaseline(state, year),
     ]);
+    const [financeBaseline, generalPrefill] = await Promise.all([
+      this.getPreviousYearFinanceBaseline(state, year, previousBaseline.tpop),
+      this.getPreviousYearGeneralPrefill(state, year, previousBaseline),
+    ]);
+    const fullBaseline: PreviousPopulationBaseline = {
+      ...previousBaseline,
+      scorecardPrev: generalPrefill.scorecardPrev,
+      coverageMeta: generalPrefill.coverageMeta,
+    };
     if (!existing) {
       return {
         state,
         year,
         status: 'draft',
-        values: this.mergePopulationPrefill({}, previousBaseline),
-        previousBaseline,
+        values: this.mergeGeneralPrefill(
+          this.mergeFinancePrefill(
+            this.mergePopulationPrefill({}, fullBaseline),
+            financeBaseline,
+          ),
+          generalPrefill.values,
+        ),
+        previousBaseline: fullBaseline,
         saved: {},
         approvals: {},
         mdaDone: {},
-        rows: null,
+        rows: generalPrefill.rows,
         seq: null,
         history: [],
         exists: false,
@@ -300,10 +1145,30 @@ export class ShpSubmissionsService {
     }
     const existingValues = ((existing.values as Record<string, any>) ??
       {}) as Record<string, any>;
+    const existingSaved = ((existing.saved as Record<string, any>) ??
+      {}) as Record<string, any>;
+    const existingRows = existing.rows as { fl?: any[]; pr?: any[] } | null;
+    const resolvedRows = {
+      fl:
+        existingRows?.fl && (existingRows.fl.length > 0 || existingSaved.p18)
+          ? existingRows.fl
+          : generalPrefill.rows.fl,
+      pr:
+        existingRows?.pr && (existingRows.pr.length > 0 || existingSaved.p19)
+          ? existingRows.pr
+          : generalPrefill.rows.pr,
+    };
     return {
       ...existing,
-      values: this.mergePopulationPrefill(existingValues, previousBaseline),
-      previousBaseline,
+      rows: resolvedRows,
+      values: this.mergeGeneralPrefill(
+        this.mergeFinancePrefill(
+          this.mergePopulationPrefill(existingValues, fullBaseline),
+          financeBaseline,
+        ),
+        generalPrefill.values,
+      ),
+      previousBaseline: fullBaseline,
       exists: true,
     };
   }
@@ -443,7 +1308,10 @@ export class ShpSubmissionsService {
     }
 
     if (previousBaseline) {
-      const lgaNameMap = new Map(SHP_LGA_NAMES.map((l) => [l.id, l.name]));
+      const lgaSource = previousBaseline.lgas?.length
+        ? previousBaseline.lgas
+        : SHP_LGA_NAMES;
+      const lgaNameMap = new Map(lgaSource.map((l) => [l.id, l.name]));
       for (const [lgaId, prevPop] of Object.entries(previousBaseline.lpop)) {
         const curPop = values[`lpop_${lgaId}`];
         if (
