@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -6,8 +7,12 @@ import {
   Post,
   Query,
   Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { Express } from 'express';
 import { JwtAuthGuard } from 'src/user/jwt-auth.guard';
 import { ReviewShpSubmissionDto } from './dto/review-shp-submission.dto';
 import { SaveShpDraftDto } from './dto/save-shp-draft.dto';
@@ -18,6 +23,55 @@ import { ShpSubmissionsService } from './shp-submissions.service';
 @UseGuards(JwtAuthGuard)
 export class ShpSubmissionsController {
   constructor(private readonly shpSubmissionsService: ShpSubmissionsService) {}
+
+  @Post('upload')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 20 * 1024 * 1024 },
+    }),
+  )
+  uploadDocument(
+    @Req() req: any,
+    @UploadedFile() file: Express.Multer.File,
+    @Body()
+    body: {
+      state?: string;
+      year?: string;
+      fieldId?: string;
+      pageId?: string;
+      sectionId?: string;
+    },
+  ) {
+    if (!file) {
+      throw new BadRequestException('A file is required for upload.');
+    }
+    if (!body?.fieldId) {
+      throw new BadRequestException('fieldId is required.');
+    }
+    return this.shpSubmissionsService.uploadDocument(req.user, {
+      file,
+      state: body.state,
+      year: body.year ? Number(body.year) : undefined,
+      fieldId: body.fieldId,
+      pageId: body.pageId,
+      sectionId: body.sectionId,
+    });
+  }
+
+  @Get('documents')
+  listDocuments(
+    @Req() req: any,
+    @Query('state') state?: string,
+    @Query('year') year?: string,
+    @Query('sectionId') sectionId?: string,
+  ) {
+    return this.shpSubmissionsService.listDocuments(
+      req.user,
+      state,
+      year ? Number(year) : undefined,
+      sectionId,
+    );
+  }
 
   @Get()
   getOne(

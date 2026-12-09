@@ -12,6 +12,7 @@ import {
   SHP_PROGRAMMES_META,
   ShpAnalyticsSyncService,
 } from './shp-analytics-sync.service';
+import { CloudinaryService } from './cloudinary.service';
 
 export interface BaselineLgaItem {
   id: string;
@@ -89,6 +90,7 @@ export class ShpSubmissionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly analyticsSync: ShpAnalyticsSyncService,
+    private readonly cloudinary: CloudinaryService = new CloudinaryService(),
   ) {}
 
   private normalizeRole(role?: string): string {
@@ -205,6 +207,36 @@ export class ShpSubmissionsService {
     return Math.round(value * 100) / 100;
   }
 
+  private resolveTargetBaselineYear(year: number): number {
+    return Math.min(year - 1, 2025);
+  }
+
+  private pickTargetYear<T extends { year?: number | null }>(
+    rows: T[],
+    preferredYear: number,
+  ): number | null {
+    const years = rows
+      .map((r) => r.year)
+      .filter((y): y is number => typeof y === 'number');
+    if (years.length === 0) return null;
+    if (years.includes(preferredYear)) return preferredYear;
+    return Math.max(...years);
+  }
+
+  private prioritizeYear<T>(
+    rows: T[],
+    getYear: (r: T) => number | null | undefined,
+    preferredYear: number,
+  ): T[] {
+    return [...rows].sort((a, b) => {
+      const ya = getYear(a) ?? 0;
+      const yb = getYear(b) ?? 0;
+      if (ya === preferredYear && yb !== preferredYear) return -1;
+      if (yb === preferredYear && ya !== preferredYear) return 1;
+      return yb - ya;
+    });
+  }
+
   private matchProgrammeIndex(raw?: string | null): number {
     const key = this.normalizeNameKey(raw);
     if (!key) return -1;
@@ -238,7 +270,7 @@ export class ShpSubmissionsService {
     year: number,
     tpop: number | null,
   ): Promise<Record<string, number>> {
-    const prevYear = year - 1;
+    const prevYear = this.resolveTargetBaselineYear(year);
     const stateVariants = this.getStateQueryVariants(state);
 
     const [prevSub, finRows, perCapitaRows] = await Promise.all([
@@ -263,24 +295,10 @@ export class ShpSubmissionsService {
       }),
     ]);
 
-    const finYears = finRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const finTargetYear = finYears.length
-      ? finYears.includes(prevYear)
-        ? prevYear
-        : Math.max(...finYears)
-      : prevYear;
+    const finTargetYear = this.pickTargetYear(finRows, prevYear) ?? prevYear;
     const scopedFinRows = finRows.filter((r) => r.year === finTargetYear);
 
-    const pcYears = perCapitaRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const pcTargetYear = pcYears.length
-      ? pcYears.includes(prevYear)
-        ? prevYear
-        : Math.max(...pcYears)
-      : prevYear;
+    const pcTargetYear = this.pickTargetYear(perCapitaRows, prevYear) ?? prevYear;
     const scopedPerCapitaRows = perCapitaRows.filter(
       (r) => r.year === pcTargetYear,
     );
@@ -566,13 +584,13 @@ export class ShpSubmissionsService {
     state: string,
     year: number,
   ): Promise<PreviousPopulationBaseline> {
-    const prevYear = year - 1;
+    const prevYear = this.resolveTargetBaselineYear(year);
     const stateVariants = this.getStateQueryVariants(state);
     const stateOr = stateVariants.map((s) => ({
       state: { equals: s, mode: 'insensitive' as const },
     }));
 
-    const [prevSub, demRows, lgaRows] = await Promise.all([
+    const [prevSub, rawDemRows, rawLgaRows] = await Promise.all([
       this.findSubmission(state, prevYear),
       this.prisma.demography.findMany({
         where: {
@@ -597,27 +615,13 @@ export class ShpSubmissionsService {
       }),
     ]);
 
+    const demRows = this.prioritizeYear(rawDemRows, (r) => r.year, prevYear);
     const prevSubValues = ((prevSub?.values as Record<string, any>) ??
       {}) as Record<string, any>;
 
-    const lgaYears = lgaRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    // Prefer full prior baseline year (when prevYear has a partial test sync of 0/1 row vs full 2025 set, pick year with most rows or max year)
-    let lgaTargetYear = prevYear;
-    if (lgaYears.length > 0) {
-      const countsByYear = new Map<number, number>();
-      for (const y of lgaYears) {
-        countsByYear.set(y, (countsByYear.get(y) ?? 0) + 1);
-      }
-      const uniqueYearsDesc = Array.from(new Set(lgaYears)).sort((a, b) => b - a);
-      const maxCount = Math.max(...Array.from(countsByYear.values()));
-      lgaTargetYear =
-        uniqueYearsDesc.find((y) => (countsByYear.get(y) ?? 0) >= maxCount * 0.8) ??
-        uniqueYearsDesc[0];
-    }
-
-    const scopedLgaRows = lgaRows.filter(
+    const lgaTargetYear =
+      this.pickTargetYear(rawLgaRows, prevYear) ?? prevYear;
+    const scopedLgaRows = rawLgaRows.filter(
       (r) =>
         (r.year ?? lgaTargetYear) === lgaTargetYear &&
         r.lga &&
@@ -726,12 +730,8 @@ export class ShpSubmissionsService {
       }
     }
 
-    const demYears = demRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const baselineYear = demYears.length
-      ? Math.max(...demYears)
-      : lgaTargetYear;
+    const baselineYear =
+      this.pickTargetYear(demRows, prevYear) ?? lgaTargetYear;
 
     return { year: baselineYear, tpop, lpop, lgas };
   }
@@ -814,12 +814,13 @@ export class ShpSubmissionsService {
         }),
       ]);
 
+    const targetBaselineYear = this.resolveTargetBaselineYear(year);
     const values: Record<string, any> = {};
     const scorecardPrev: Record<string, 'G' | 'R' | null> = {};
     const coverageMeta: Record<string, BaselineCoverageMetaItem> = {};
 
-    // 1. Page 1 fixed Demography metrics (yr, land, nlga, nward) — ordered desc so latest prior year fills each metric
-    for (const r of demRows) {
+    // 1. Page 1 fixed Demography metrics (yr, land, nlga, nward) — prioritize 2025 baseline year
+    for (const r of this.prioritizeYear(demRows, (x) => x.year, targetBaselineYear)) {
       if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
       const k = this.normalizeNameKey(r.indicator);
       if (k === 'yearcreated' || k === 'yearofcreation') {
@@ -841,10 +842,7 @@ export class ShpSubmissionsService {
     }
 
     // 2. Page 7 Training Institutions (0: College of Medicine, 1: Nursing & Midwifery, 2: Health Technology, 3: Pharmacy)
-    const trYears = trRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const trTargetYear = trYears.length ? Math.max(...trYears) : null;
+    const trTargetYear = this.pickTargetYear(trRows, targetBaselineYear);
     if (trTargetYear !== null) {
       for (const r of trRows.filter((row) => row.year === trTargetYear)) {
         if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
@@ -868,10 +866,7 @@ export class ShpSubmissionsService {
     }
 
     // 3. Page 7 Admission Quotas (q0..q12)
-    const qYears = quotaRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const qTargetYear = qYears.length ? Math.max(...qYears) : null;
+    const qTargetYear = this.pickTargetYear(quotaRows, targetBaselineYear);
     if (qTargetYear !== null) {
       for (const r of quotaRows.filter((row) => row.year === qTargetYear)) {
         if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
@@ -939,8 +934,17 @@ export class ShpSubmissionsService {
       { scId: 'hm', idx: 2, keys: ['functionalhealthdatacommittee', 'functionalityofhealthdataconsultativecommittee'] },
       { scId: 'hm', idx: 3, keys: ['functionaldatacentre', 'availabilityofdatacentrewithatleastthreecomputersacentralscreenandstaffcapacity'] },
       { scId: 'hm', idx: 4, keys: ['nhmisreportingrate80', 'nhmisreportingrateofatleast80'] },
+      { scId: 'hs', idx: 0, keys: ['statejeeandfiveyearsaphs', 'jee', 'saphs'] },
+      { scId: 'hs', idx: 1, keys: ['annualassessmentandannualoperationalplan'] },
+      { scId: 'hs', idx: 2, keys: ['functionalmultisectoralphemc', 'governanceplatform'] },
+      { scId: 'hs', idx: 3, keys: ['ncdcrecognisedpublichealthlaboratory', 'phlab'] },
+      { scId: 'hs', idx: 4, keys: ['epidemiologyunitwithdedicatedfunding', 'epidunit'] },
+      { scId: 'hs', idx: 5, keys: ['atleast50ofoutbreaksmeeting717', '717target'] },
+      { scId: 'hs', idx: 6, keys: ['intrastatespecimenreferralandtransport', 'referralmechanism'] },
+      { scId: 'hs', idx: 7, keys: ['functionalpheoc', 'pheoc'] },
+      { scId: 'hs', idx: 8, keys: ['functionalinfectiousdiseasetreatmentfacility', 'infectiousdiseasehospital'] },
     ];
-    for (const r of scRows) {
+    for (const r of this.prioritizeYear(scRows, (x) => x.year, targetBaselineYear)) {
       const indKey = this.normalizeNameKey(r.indicator);
       if (!indKey) continue;
       const match = scorecardMatchers.find((m) => m.keys.includes(indKey));
@@ -977,11 +981,11 @@ export class ShpSubmissionsService {
       { key: 'cov_dm', unit: 'count', indicators: ['newcasesofdiabetesmellitus'] },
       { key: 'cov_htn', unit: 'count', indicators: ['newcasesofhypertension'] },
     ];
-    const sortedCovRows = [...covRows].sort((a, b) => {
-      if (a.calendar_year === 2025 && b.calendar_year !== 2025) return -1;
-      if (b.calendar_year === 2025 && a.calendar_year !== 2025) return 1;
-      return (b.calendar_year ?? 0) - (a.calendar_year ?? 0);
-    });
+    const sortedCovRows = this.prioritizeYear(
+      covRows,
+      (x) => x.calendar_year,
+      targetBaselineYear,
+    );
     for (const r of sortedCovRows) {
       if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
       const indKey = this.normalizeNameKey(r.indicator);
@@ -1008,7 +1012,7 @@ export class ShpSubmissionsService {
       { key: 'out_imr', indicators: ['infantmortalityrate', 'infantmortality'] },
       { key: 'out_u5mr', indicators: ['under5mortalityrate', 'under5mortality'] },
     ];
-    for (const r of outRows) {
+    for (const r of this.prioritizeYear(outRows, (x) => x.calendar_year, targetBaselineYear)) {
       if (typeof r.value !== 'number' || !Number.isFinite(r.value)) continue;
       const indKey = this.normalizeNameKey(r.indicator);
       const match = outMatchers.find((m) => m.indicators.includes(indKey));
@@ -1040,10 +1044,7 @@ export class ShpSubmissionsService {
       }
     });
 
-    const prYears = prRows
-      .map((r) => r.year)
-      .filter((y): y is number => typeof y === 'number');
-    const prTargetYear = prYears.length ? Math.max(...prYears) : null;
+    const prTargetYear = this.pickTargetYear(prRows, targetBaselineYear);
     const scopedPrRows =
       prTargetYear !== null ? prRows.filter((r) => r.year === prTargetYear) : [];
     const lgaByNorm = new Map(
@@ -1108,9 +1109,16 @@ export class ShpSubmissionsService {
   async getOne(user: AuthReqUser, stateParam?: string, yearParam?: number) {
     const state = this.resolveTargetState(user, stateParam);
     const year = yearParam ? Number(yearParam) : new Date().getFullYear();
-    const [existing, previousBaseline] = await Promise.all([
+    const [existing, previousBaseline, docRows] = await Promise.all([
       this.findSubmission(state, year),
       this.getPreviousYearPopulationBaseline(state, year),
+      this.prisma.shp_Document.findMany({
+        where: {
+          state: { equals: state, mode: 'insensitive' },
+          year,
+        },
+        orderBy: { updatedAt: 'desc' },
+      }),
     ]);
     const [financeBaseline, generalPrefill] = await Promise.all([
       this.getPreviousYearFinanceBaseline(state, year, previousBaseline.tpop),
@@ -1121,18 +1129,46 @@ export class ShpSubmissionsService {
       scorecardPrev: generalPrefill.scorecardPrev,
       coverageMeta: generalPrefill.coverageMeta,
     };
+
+    const existingDocs = ((existing?.documents as Record<string, any>) ??
+      {}) as Record<string, any>;
+    const mergedDocuments: Record<string, any> = { ...existingDocs };
+    for (const d of docRows) {
+      mergedDocuments[d.fieldId] = {
+        url: d.url,
+        name: d.fileName,
+        sectionId: d.sectionId,
+        pageId: d.pageId,
+        publicId: d.publicId,
+        mimeType: d.mimeType,
+        bytes: d.bytes,
+        uploadedAt: d.updatedAt,
+      };
+    }
+
+    const baseValues = this.mergeGeneralPrefill(
+      this.mergeFinancePrefill(
+        this.mergePopulationPrefill(
+          ((existing?.values as Record<string, any>) ?? {}) as Record<string, any>,
+          fullBaseline,
+        ),
+        financeBaseline,
+      ),
+      generalPrefill.values,
+    );
+    for (const [fId, meta] of Object.entries(mergedDocuments)) {
+      if (meta?.url) {
+        baseValues[fId] = meta.url;
+      }
+    }
+
     if (!existing) {
       return {
         state,
         year,
         status: 'draft',
-        values: this.mergeGeneralPrefill(
-          this.mergeFinancePrefill(
-            this.mergePopulationPrefill({}, fullBaseline),
-            financeBaseline,
-          ),
-          generalPrefill.values,
-        ),
+        values: baseValues,
+        documents: mergedDocuments,
         previousBaseline: fullBaseline,
         saved: {},
         approvals: {},
@@ -1143,8 +1179,6 @@ export class ShpSubmissionsService {
         exists: false,
       };
     }
-    const existingValues = ((existing.values as Record<string, any>) ??
-      {}) as Record<string, any>;
     const existingSaved = ((existing.saved as Record<string, any>) ??
       {}) as Record<string, any>;
     const existingRows = existing.rows as { fl?: any[]; pr?: any[] } | null;
@@ -1161,16 +1195,175 @@ export class ShpSubmissionsService {
     return {
       ...existing,
       rows: resolvedRows,
-      values: this.mergeGeneralPrefill(
-        this.mergeFinancePrefill(
-          this.mergePopulationPrefill(existingValues, fullBaseline),
-          financeBaseline,
-        ),
-        generalPrefill.values,
-      ),
+      values: baseValues,
+      documents: mergedDocuments,
       previousBaseline: fullBaseline,
       exists: true,
     };
+  }
+
+  async uploadDocument(
+    user: AuthReqUser,
+    params: {
+      file: Express.Multer.File;
+      state?: string;
+      year?: number;
+      fieldId: string;
+      pageId?: string;
+      sectionId?: string;
+    },
+  ) {
+    const role = this.normalizeRole(user.role);
+    const isNational = this.isNationalRole(role);
+    if (role !== 'dhprs' && role !== 'mda' && !isNational) {
+      throw new ForbiddenException(
+        'Only State DHPRS, assigned MDA officers, or NGF admins can upload documents.',
+      );
+    }
+
+    const state = this.resolveTargetState(user, params.state);
+    const year = params.year ? Number(params.year) : new Date().getFullYear();
+    const fieldId = params.fieldId.trim();
+    const pageId = params.pageId?.trim() || null;
+    const sectionId = params.sectionId?.trim() || null;
+
+    const existing = await this.findSubmission(state, year);
+    if (
+      !isNational &&
+      existing &&
+      (existing.status === 'submitted' ||
+        existing.status === 'approved' ||
+        existing.status === 'published')
+    ) {
+      throw new BadRequestException(
+        `Form for ${state} (${year}) is currently ${existing.status} and locked from uploads.`,
+      );
+    }
+    if (!isNational && existing?.status === 'mda_review' && role !== 'mda') {
+      throw new BadRequestException(
+        `Form for ${state} (${year}) is currently under MDA Officer review and locked from DHPRS uploads.`,
+      );
+    }
+
+    const uploaded = await this.cloudinary.uploadFile({
+      buffer: params.file.buffer,
+      originalName: params.file.originalname,
+      mimeType: params.file.mimetype,
+      state,
+      year,
+      segment: sectionId || pageId || fieldId,
+    });
+
+    const docRecord = await this.prisma.shp_Document.upsert({
+      where: {
+        state_year_fieldId: {
+          state,
+          year,
+          fieldId,
+        },
+      },
+      create: {
+        state,
+        year,
+        sectionId,
+        pageId,
+        fieldId,
+        fileName: params.file.originalname,
+        url: uploaded.url,
+        publicId: uploaded.publicId,
+        resourceType: uploaded.resourceType,
+        mimeType: params.file.mimetype || null,
+        bytes: uploaded.bytes,
+        uploadedBy: user.username,
+      },
+      update: {
+        sectionId,
+        pageId,
+        fileName: params.file.originalname,
+        url: uploaded.url,
+        publicId: uploaded.publicId,
+        resourceType: uploaded.resourceType,
+        mimeType: params.file.mimetype || null,
+        bytes: uploaded.bytes,
+        uploadedBy: user.username,
+      },
+    });
+
+    const prevDocs = ((existing?.documents as Record<string, any>) ??
+      {}) as Record<string, any>;
+    const prevValues = ((existing?.values as Record<string, any>) ?? {}) as Record<
+      string,
+      any
+    >;
+    const docEntry = {
+      url: docRecord.url,
+      name: docRecord.fileName,
+      sectionId: docRecord.sectionId,
+      pageId: docRecord.pageId,
+      publicId: docRecord.publicId,
+      mimeType: docRecord.mimeType,
+      bytes: docRecord.bytes,
+      uploadedAt: docRecord.updatedAt,
+    };
+    const nextDocuments = {
+      ...prevDocs,
+      [fieldId]: docEntry,
+    };
+    const nextValues = {
+      ...prevValues,
+      [fieldId]: docRecord.url,
+    };
+
+    if (existing) {
+      await this.prisma.shp_Submission.update({
+        where: { id: existing.id },
+        data: {
+          documents: nextDocuments,
+          values: nextValues,
+          updatedBy: user.username,
+        },
+      });
+    } else {
+      await this.prisma.shp_Submission.create({
+        data: {
+          state,
+          year,
+          status: 'draft',
+          documents: nextDocuments,
+          values: nextValues,
+          updatedBy: user.username,
+        },
+      });
+    }
+
+    return {
+      url: docRecord.url,
+      publicId: docRecord.publicId,
+      fileName: docRecord.fileName,
+      fieldId: docRecord.fieldId,
+      pageId: docRecord.pageId,
+      sectionId: docRecord.sectionId,
+      documents: nextDocuments,
+    };
+  }
+
+  async listDocuments(
+    user: AuthReqUser,
+    stateParam?: string,
+    yearParam?: number,
+    sectionId?: string,
+  ) {
+    const state = this.resolveTargetState(user, stateParam);
+    const year = yearParam ? Number(yearParam) : new Date().getFullYear();
+    const docs = await this.prisma.shp_Document.findMany({
+      where: {
+        state: { equals: state, mode: 'insensitive' },
+        year,
+        ...(sectionId ? { sectionId: sectionId.trim() } : {}),
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+    return { state, year, total: docs.length, data: docs };
   }
 
   async listAll(user: AuthReqUser, yearParam?: number) {
@@ -1960,6 +2153,10 @@ export class ShpSubmissionsService {
         any
       >,
       rows: (existing.rows as any) ?? null,
+      documents: ((existing.documents as Record<string, any>) ?? {}) as Record<
+        string,
+        any
+      >,
     });
 
     const nowStamp = this.stampNow();

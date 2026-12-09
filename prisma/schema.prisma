@@ -119,15 +119,17 @@ model Insurance_Coverage {
 }
 
 model Scorecards {
-  id        Int     @id @default(autoincrement())
-  zone      String?
-  state     String?
-  year      Int?
-  page      String?
-  name      String?
-  indicator String?
-  value     String?
-  round     String?
+  id           Int     @id @default(autoincrement())
+  zone         String?
+  state        String?
+  year         Int?
+  page         String?
+  name         String?
+  indicator    String?
+  value        String?
+  round        String?
+  documentUrl  String?
+  documentName String?
 }
 
 model Access_Service_Utilization {
@@ -289,6 +291,7 @@ model Shp_Submission {
   year        Int
   status      String    @default("draft")
   values      Json      @default("{}")
+  documents   Json      @default("{}")
   saved       Json      @default("{}")
   approvals   Json      @default("{}")
   mdaDone     Json      @default("{}")
@@ -304,4 +307,25 @@ model Shp_Submission {
   updatedAt   DateTime  @updatedAt
 
   @@unique([state, year])
+}
+
+model Shp_Document {
+  id           Int      @id @default(autoincrement())
+  state        String
+  year         Int
+  sectionId    String?
+  pageId       String?
+  fieldId      String
+  fileName     String
+  url          String
+  publicId     String?
+  resourceType String?
+  mimeType     String?
+  bytes        Int?
+  uploadedBy   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([state, year, fieldId])
+  @@index([state, year, sectionId])
 }

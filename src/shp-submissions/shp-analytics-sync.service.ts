@@ -207,6 +207,21 @@ const SHP_SCORECARD_META: Array<{
       'NHMIS Reporting Rate of at least 80%',
     ],
   },
+  {
+    id: 'hs',
+    dashboardName: 'Health Security',
+    items: [
+      'State JEE and five-year SAPHS',
+      'Annual assessment and Annual Operational Plan',
+      'Functional multisectoral PHEMC',
+      'NCDC-recognised public health laboratory',
+      'Epidemiology Unit with dedicated funding',
+      'At least 50% of outbreaks meeting 7-1-7',
+      'Intra-state specimen referral and transport',
+      'Functional PHEOC',
+      'Functional infectious disease treatment facility',
+    ],
+  },
 ];
 
 const SHP_COVERAGE_META: Array<{
@@ -268,6 +283,7 @@ export class ShpAnalyticsSyncService {
     year: number;
     values: Record<string, any>;
     rows?: { fl?: Array<{ k: string }>; pr?: Array<{ k: string }> } | null;
+    documents?: Record<string, { url?: string; name?: string }> | null;
   }) {
     const state = params.state.trim();
     const year = Number(params.year);
@@ -548,6 +564,17 @@ export class ShpAnalyticsSyncService {
       sc.items.forEach((label, i) => {
         const raw = v[`sc_${sc.id}_${i}`];
         if (raw === 'Met' || raw === 'Not met') {
+          const evKey = `ev_${sc.id}_${i}`;
+          const docMeta = params.documents?.[evKey];
+          const rawEv = v[evKey];
+          const docUrl =
+            docMeta?.url ||
+            (typeof rawEv === 'string' && /^https?:\/\//i.test(rawEv)
+              ? rawEv
+              : null);
+          const docName =
+            docMeta?.name ||
+            (typeof rawEv === 'string' && rawEv.trim() ? rawEv.trim() : null);
           scorecardRows.push({
             zone,
             state,
@@ -557,6 +584,8 @@ export class ShpAnalyticsSyncService {
             indicator: label,
             value: raw === 'Met' ? '1' : '0',
             round: `Round 1 (${year})`,
+            documentUrl: docUrl,
+            documentName: docName,
           });
         }
       });
