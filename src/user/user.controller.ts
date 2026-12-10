@@ -15,6 +15,7 @@ import {
   UseInterceptors,
   Sse,
   Req,
+  Res,
   Query,
 } from '@nestjs/common';
 import { UserService } from './user.service';
@@ -23,11 +24,12 @@ import { UpdateUserDto } from './update-user.dto';
 import { LoginDto } from './login.dto';
 import { ResetPasswordDto } from './reset-password.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
+import { AUTH_COOKIE_NAME } from './jwt.strategy';
 import { Roles } from './roles.decorator';
 import { RolesGuard } from './roles.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
 import * as XLSX from 'xlsx';
-import { Express } from 'express';
+import { Express, Request, Response } from 'express';
 import { interval, map, Observable, take } from 'rxjs';
 
 @Controller('user')
@@ -95,18 +97,65 @@ export class UserController {
     return this.userService.remove(id, req.user.id);
   }
 
+  private isBrowserHttps(req: Request): boolean {
+    const originHeader = String(req.headers?.origin || '').toLowerCase();
+    if (originHeader) {
+      return originHeader.startsWith('https://');
+    }
+    const forwardedProto = String(
+      req.headers?.['x-forwarded-proto'] || '',
+    ).toLowerCase();
+    return Boolean(req.secure || forwardedProto === 'https');
+  }
+
+  private setAuthCookie(req: Request, res: Response, token: string) {
+    res.cookie(AUTH_COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: this.isBrowserHttps(req),
+      path: '/',
+      maxAge: 24 * 60 * 60 * 1000,
+    });
+  }
+
   @Post('login')
-  async login(@Body() loginDto: LoginDto) {
+  async login(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Body() loginDto: LoginDto,
+  ) {
     const user = await this.userService.validateUser(
       loginDto.email,
       loginDto.password,
     );
-    return this.userService.login(user);
+    const result = await this.userService.login(user);
+    this.setAuthCookie(req, res, result.access_token);
+    return { user: result.user };
   }
 
   @Post('official-login')
-  async officialLogin(@Body() loginDto: LoginDto) {
-    return this.userService.officialLogin(loginDto.email, loginDto.password);
+  async officialLogin(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Body() loginDto: LoginDto,
+  ) {
+    const result = await this.userService.officialLogin(
+      loginDto.email,
+      loginDto.password,
+    );
+    this.setAuthCookie(req, res, result.access_token);
+    return { user: result.user };
+  }
+
+  @Post('logout')
+  logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    res.clearCookie(AUTH_COOKIE_NAME, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: this.isBrowserHttps(req),
+      path: '/',
+    });
+    return { ok: true };
   }
 
   @Post('reset-password')
